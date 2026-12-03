@@ -1,0 +1,68 @@
+material:
+  name: ice
+  elements: ["H", "O"]
+  phases: ["crystalline", "amorphous"]
+  data_path: data/ice.db
+  reference_energies_path: null
+  auto_fit_reference_energies: true
+
+ldos:
+  enabled: true
+  e_min: -25.0
+  e_max: 15.0
+  num_bins: 256
+  sigma: 0.2
+  hidden_dim: 1024
+  dropout: 0.0
+  beta: 2.0
+  integral_weight: 0.1
+  smooth_l1_beta: 0.01
+
+model:
+  base_model: orb_v3_direct_inf_omat
+  precision: float32-high
+  latent_dim: 256
+  trainable_reference_energies: false
+  freeze_backbone: false
+  unfreeze_epoch: null
+
+loss:
+  energy_weight: 1.0
+  forces_weight: 10.0
+  stress_weight: 0.1
+  ldos_weight: 1.0
+  force_loss_type: mse
+  huber_delta: 0.5
+  use_variance_scaling: true
+
+data:
+  batch_size: 8
+  eval_batch_size: 16
+  num_workers: 2
+  val_fraction: 0.1
+  num_folds: 5
+  fold_index: 0
+  stratify_by_phase: true
+  data_fraction: 1.0
+  augmentation: true
+  use_local_graphs: false
+  local_cutoff: 6.0
+  local_pbc: true
+
+training:
+  checkpoint_path: ckpts/ice
+  max_epochs: 120
+  lr: 3.0e-4
+  backbone_lr: 5.0e-5
+  min_lr: 1.0e-6
+  scheduler: cosine
+  warmup_epochs: 3
+  clip_grad: 1.0
+  accumulation_steps: 1
+  early_stopping_patience: 20
+  early_stopping_min_delta: 1.0e-4
+  eval_every: 1
+  save_every: 10
+  log_freq: 10
+  random_seed: 42
+  device_id: 0
