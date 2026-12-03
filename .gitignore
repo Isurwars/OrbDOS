@@ -19,3 +19,7 @@ simulation_output/
 *.pt
 *.log
 *.err
+l-Bi/
+castep_runs/
+*.arc
+*.car
