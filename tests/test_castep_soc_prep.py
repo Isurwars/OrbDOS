@@ -87,6 +87,8 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
     assert summary["input_files"] == 2
     assert summary["total_scanned"] == 4
     assert summary["standard_frames"] == 2  # frames 0 and 2 from small.arc (2 atoms)
+    assert summary["standard_32_frames"] == 1
+    assert summary["standard_64_frames"] == 1
     assert summary["large_frames"] == 1     # frame 0 from big.car (4 atoms)
 
     # Check .cell translation
@@ -108,19 +110,47 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
     assert "write_bands                : true" in param_text
     assert "write_checkpoint           : none" in param_text
 
-    # Check Beowulf SLURM script preserves MS 25.1 MPI workaround & resumability
-    std_sh = (out_dir / "submit_standard_array.sh").read_text(encoding="utf-8")
-    assert "#SBATCH --partition=32_cores" in std_sh
-    assert "CreateMachineFile.pl" in std_sh
-    assert 'I_MPI_HYDRA_BOOTSTRAP="fork"' in std_sh
-    assert 'I_MPI_FABRICS="shm"' in std_sh
-    assert "unset SLURM_JOB_NODELIST" in std_sh
-    assert "RunCASTEP.sh" in std_sh
-    assert "[SKIP]" in std_sh
+    # Check Beowulf SLURM scripts preserve MS 25.1 MPI workaround, %1 throttling, and Phase 1/2 split
+    std32_sh = (out_dir / "submit_standard_32_array.sh").read_text(encoding="utf-8")
+    assert "#SBATCH --partition=32_cores" in std32_sh
+    assert "#SBATCH --ntasks-per-node=32" in std32_sh
+    assert "#SBATCH --array=1-1%1" in std32_sh
+    assert "standard_32_seeds.txt" in std32_sh
+    assert "CreateMachineFile.pl" in std32_sh
+    assert 'I_MPI_HYDRA_BOOTSTRAP="fork"' in std32_sh
+    assert 'I_MPI_FABRICS="shm"' in std32_sh
+    assert "unset SLURM_JOB_NODELIST" in std32_sh
+    assert "RunCASTEP.sh" in std32_sh
+    assert "[SKIP]" in std32_sh
+
+    std64_sh = (out_dir / "submit_standard_64_array.sh").read_text(encoding="utf-8")
+    assert "#SBATCH --partition=64_cores" in std64_sh
+    assert "#SBATCH --ntasks-per-node=64" in std64_sh
+    assert "#SBATCH --array=1-1%1" in std64_sh
+    assert "standard_64_seeds.txt" in std64_sh
 
     lrg_sh = (out_dir / "submit_large_array.sh").read_text(encoding="utf-8")
     assert "#SBATCH --partition=64_cores" in lrg_sh
+    assert "#SBATCH --nodelist=node08" in lrg_sh
     assert "#SBATCH --ntasks-per-node=64" in lrg_sh
+    assert "#SBATCH --array=1-1%1" in lrg_sh
+
+    submit_all_sh = (out_dir / "submit_all.sh").read_text(encoding="utf-8")
+    assert "submit_standard_32_array.sh" in submit_all_sh
+    assert "submit_standard_64_array.sh" in submit_all_sh
+    assert "--dependency=afterany:" in submit_all_sh
+    assert "submit_large_array.sh" in submit_all_sh
 
     smoke_sh = (out_dir / "submit_smoke_test.sh").read_text(encoding="utf-8")
     assert 'SEED="frame_small_0000_2atoms"' in smoke_sh
+
+
+def test_split_standard_seeds_balances_by_atom_count() -> None:
+    entries = [(f"s128_{i}", 128) for i in range(30)] + [(f"s216_{i}", 216) for i in range(147)]
+    s32, s64 = prep._split_standard_seeds(entries)
+    assert len(s32) + len(s64) == 177
+    assert set(s32).isdisjoint(set(s64))
+    # All 128-atom frames go to 32_cores first; remaining 216-atom frames are balanced
+    assert all(f"s128_{i}" in s32 for i in range(30))
+    assert len(s32) == 82
+    assert len(s64) == 95
