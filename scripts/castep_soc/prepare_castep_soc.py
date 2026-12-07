@@ -28,7 +28,7 @@ from pathlib import Path
 # Default 5-valence (6s2 6p3) relativistic norm-conserving OTFG string for Bismuth.
 # Covers the [-15, +10] eV valence/conduction LDOS window while running ~3-5x faster
 # than the 15-valence (5d10 6s2 6p3) default NCP on 216-512 atom SOC cells.
-DEFAULT_BI_5VAL_NCP = "Bi 3|2.4|2.4|2.0|10|11|12|60N:61N:52L"
+DEFAULT_BI_5VAL_NCP = "Bi 2|2.2|8|10|11|60N:61N(qc=7)"
 DEFAULT_BI_BUILTIN_NCP = "Bi NCP"
 
 
