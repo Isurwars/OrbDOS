@@ -1,5 +1,6 @@
 """Unit tests for multi-format ingestion, phase tagging, and E0 reference fitting."""
 
+import struct
 from pathlib import Path
 
 import ase
@@ -14,6 +15,7 @@ from orbdos.ingest import (
     fit_reference_energies,
     ingest_ase_source,
     parse_castep_file,
+    parse_castep_pdos_weights,
     write_ase_database,
 )
 
@@ -150,3 +152,37 @@ def test_parse_castep_file_prefers_corrected_energy_and_parses_stress(tmp_path: 
         encoding="utf-8",
     )
     assert parse_castep_file(no_fbsc)["energy"] == pytest.approx(-1380.40)
+
+
+def test_parse_castep_pdos_weights_big_endian_records(tmp_path: Path) -> None:
+    """Verify Fortran unformatted .pdos_weights parsing matches CASTEP SinglePoint layout."""
+    pdos_path = tmp_path / "sample.pdos_weights"
+
+    def _write_rec(fh, arr: np.ndarray) -> None:
+        raw = arr.tobytes()
+        fh.write(struct.pack(">i", len(raw)))
+        fh.write(raw)
+        fh.write(struct.pack(">i", len(raw)))
+
+    expected = np.array([[0.6, 0.2], [0.4, 0.8]], dtype=">f8")  # (norb=2, nbands=2)
+    with pdos_path.open("wb") as fh:
+        _write_rec(fh, np.array([1], dtype=">i4"))  # nkpts
+        _write_rec(fh, np.array([1], dtype=">i4"))  # nspins
+        _write_rec(fh, np.array([2], dtype=">i4"))  # norb
+        _write_rec(fh, np.array([2], dtype=">i4"))  # max_eig
+        _write_rec(fh, np.array([1, 1], dtype=">i4"))  # species
+        _write_rec(fh, np.array([1, 2], dtype=">i4"))  # ion
+        _write_rec(fh, np.array([0, 1], dtype=">i4"))  # am_channel
+        # kpt header (int32 + 3x float64 = 28 bytes)
+        kpt_raw = struct.pack(">i3d", 1, 0.0, 0.0, 0.0)
+        fh.write(struct.pack(">i", len(kpt_raw)) + kpt_raw + struct.pack(">i", len(kpt_raw)))
+        _write_rec(fh, np.array([1], dtype=">i4"))  # spin index
+        _write_rec(fh, np.array([2], dtype=">i4"))  # neigs
+        _write_rec(fh, expected[:, 0])
+        _write_rec(fh, expected[:, 1])
+
+    parsed = parse_castep_pdos_weights(pdos_path)
+    assert list(parsed["ion"]) == [1, 2]
+    assert list(parsed["am_channel"]) == [0, 1]
+    assert parsed["pdos_weights"].shape == (2, 2, 1, 1)
+    assert parsed["pdos_weights"][:, :, 0, 0] == pytest.approx(expected.astype(np.float64))

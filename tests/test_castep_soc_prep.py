@@ -101,21 +101,26 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
     assert prep.DEFAULT_BI_5VAL_NCP in cell_text
     assert "kpoint_mp_grid          1 1 1" in cell_text
 
-    # Check SOC + Stress + PDOS .param (optimized SinglePoint + no FBSC)
+    # Check scalar-relativistic SinglePoint + Stress + PDOS .param defaults
     param_text = (out_dir / "template.param").read_text(encoding="utf-8")
     assert "task                       : SinglePoint" in param_text
     assert "spectral_task" not in param_text
     assert "finite_basis_corr          : none" in param_text
     assert "fine_grid_scale            : 2.0" in param_text
     assert "write_cst_esp              : false" in param_text
-    assert "spin_treatment             : vector" in param_text
-    assert "spin_orbit_coupling        : true" in param_text
+    assert "spin_polarized             : false" in param_text
+    assert "spin_orbit_coupling        : false" in param_text
     assert "calculate_stress           : true" in param_text
     assert "pdos_calculate_weights     : true" in param_text
     assert "write_bands                : true" in param_text
     assert "write_checkpoint           : none" in param_text
 
-    # Check Beowulf SLURM scripts preserve MS 25.1 MPI workaround, %1 throttling, and Phase 1/2 split
+    # Explicit SOC mode still supported via format_castep_param(soc=True)
+    soc_param = prep.format_castep_param(soc=True)
+    assert "spin_treatment             : vector" in soc_param
+    assert "spin_orbit_coupling        : true" in soc_param
+
+    # Check Beowulf SLURM scripts preserve MS 25.1 MPI workaround, %1 throttling, and .pdos_weights support
     std32_sh = (out_dir / "submit_standard_32_array.sh").read_text(encoding="utf-8")
     assert "#SBATCH --partition=32_cores" in std32_sh
     assert "#SBATCH --ntasks-per-node=32" in std32_sh
@@ -126,6 +131,7 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
     assert 'I_MPI_FABRICS="shm"' in std32_sh
     assert "unset SLURM_JOB_NODELIST" in std32_sh
     assert "RunCASTEP.sh" in std32_sh
+    assert ".pdos_weights" in std32_sh
     assert "[SKIP]" in std32_sh
 
     std64_sh = (out_dir / "submit_standard_64_array.sh").read_text(encoding="utf-8")

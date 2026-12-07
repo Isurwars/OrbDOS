@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import struct
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -191,6 +192,67 @@ def parse_castep_bands(filename: str | Path) -> np.ndarray:
     return np.asarray(eigenvalues, dtype=np.float64)
 
 
+def parse_castep_pdos_weights(filename: str | Path) -> dict[str, Any]:
+    """Parse a CASTEP binary ``.pdos_weights`` file (big-endian Fortran unformatted).
+
+    CASTEP ``task : SinglePoint`` writes ``.pdos_weights`` (omitting the two-record
+    ``fversion``/``fheader`` preamble of ``Spectral`` ``.pdos_bin``). Returns the
+    same dictionary schema as ``castepxbin.read_pdos_bin``.
+
+    Args:
+        filename: Path to the ``.pdos_weights`` binary file.
+
+    Returns:
+        Dictionary containing ``species``, ``ion``, ``am_channel``, and
+        ``pdos_weights`` of shape ``[num_popn_orb, max_eigenvalues, num_kpoints, num_spins]``.
+    """
+    with open(filename, "rb") as f:
+        def _read_record(dtype: str) -> np.ndarray:
+            hdr = f.read(4)
+            if len(hdr) < 4:
+                raise EOFError(f"Unexpected EOF reading record header in {filename}")
+            n_bytes = struct.unpack(">i", hdr)[0]
+            data = f.read(n_bytes)
+            trl = struct.unpack(">i", f.read(4))[0]
+            if n_bytes != trl:
+                raise ValueError(f"Fortran record length mismatch ({n_bytes} != {trl}) in {filename}")
+            return np.frombuffer(data, dtype=dtype)
+
+        num_kpoints = int(_read_record(">i4")[0])
+        num_spins = int(_read_record(">i4")[0])
+        num_popn_orb = int(_read_record(">i4")[0])
+        max_eigenvalues = int(_read_record(">i4")[0])
+        species = _read_record(">i4").copy()
+        ion = _read_record(">i4").copy()
+        am_channel = _read_record(">i4").copy()
+
+        weights = np.zeros(
+            (num_popn_orb, max_eigenvalues, num_kpoints, num_spins),
+            dtype=np.float64,
+        )
+        for ik in range(num_kpoints):
+            # K-point header record: int32 index + 3x float64 fractional coords (28 bytes)
+            hdr = f.read(4)
+            n_bytes = struct.unpack(">i", hdr)[0]
+            f.read(n_bytes)
+            trl = struct.unpack(">i", f.read(4))[0]
+            if n_bytes != trl:
+                raise ValueError(f"K-point record mismatch ({n_bytes} != {trl}) in {filename}")
+
+            for ispin in range(num_spins):
+                _ = _read_record(">i4")  # spin index
+                num_eigs = int(_read_record(">i4")[0])
+                for ib in range(num_eigs):
+                    weights[:, ib, ik, ispin] = _read_record(">f8")
+
+    return {
+        "species": species,
+        "ion": ion,
+        "am_channel": am_channel,
+        "pdos_weights": weights,
+    }
+
+
 def ingest_castep_dir(
     castep_dir: str | Path,
     phase: str = "default",
@@ -210,11 +272,13 @@ def ingest_castep_dir(
         base = os.path.splitext(os.path.basename(castep_path))[0]
         folder = os.path.dirname(castep_path)
         bands_path = os.path.join(folder, f"{base}.bands")
-        pdos_path = os.path.join(folder, f"{base}.pdos_bin")
+        pdos_weights_path = os.path.join(folder, f"{base}.pdos_weights")
+        pdos_bin_path = os.path.join(folder, f"{base}.pdos_bin")
+        pdos_path = pdos_weights_path if os.path.isfile(pdos_weights_path) else pdos_bin_path
 
         has_electronic = os.path.isfile(bands_path) and os.path.isfile(pdos_path)
         if require_ldos and not has_electronic:
-            logger.warning("Skipping %s: missing .bands or .pdos_bin", base)
+            logger.warning("Skipping %s: missing .bands or .pdos_weights/.pdos_bin", base)
             continue
 
         frame = parse_castep_file(castep_path)
@@ -243,7 +307,10 @@ def ingest_castep_dir(
         data_payload: dict[str, Any] = {}
         if has_electronic:
             eigs_ha = parse_castep_bands(bands_path)
-            pdos_data = castepxbin.read_pdos_bin(pdos_path)
+            if pdos_path.endswith(".pdos_weights"):
+                pdos_data = parse_castep_pdos_weights(pdos_path)
+            else:
+                pdos_data = castepxbin.read_pdos_bin(pdos_path)
             weights = pdos_data["pdos_weights"]
             ions = pdos_data["ion"]
             species_indices_pdos = pdos_data["species"]

@@ -192,30 +192,45 @@ def format_castep_param(
     max_scf_cycles: int = 150,
     task: str = "SinglePoint",
     finite_basis_corr: str = "none",
+    soc: bool = False,
 ) -> str:
-    """Generate CASTEP 2025 ``template.param`` for SOC Energy + Forces + Stress + PDOS.
+    """Generate CASTEP 2025 ``template.param`` for Energy + Forces + Stress + PDOS.
 
-    Defaults to ``task : SinglePoint`` (with ``pdos_calculate_weights : true`` and
-    ``write_bands : true``) and ``finite_basis_corr : none``, avoiding the redundant
-    NSCF Spectral pass (~62% wall time) and 2 extra FBSC SCFs (~11% wall time) when
-    SCF and DOS share the same Gamma-point mesh.
+    Defaults to scalar-relativistic ``task : SinglePoint`` (``spin_orbit_coupling : false``,
+    ``finite_basis_corr : none``), which avoids both the redundant NSCF Spectral pass
+    (~62% wall time) and the CASTEP 25.100 spinor PDOS projection bug that zeroes out
+    ``6s`` weights when ``spin_orbit_coupling : true``.
     """
     is_spectral = task.strip().lower() == "spectral"
     spectral_task_line = "spectral_task              : DOS\n" if is_spectral else ""
     spectral_bands_line = (
         f"spectral_perc_extra_bands  : {extra_bands_pct}\n" if is_spectral else ""
     )
+    if soc:
+        spin_block = (
+            "# Spin-Orbit Coupling (requires relativistic norm-conserving pseudopotentials)\n"
+            "spin_treatment             : vector\n"
+            "spin_orbit_coupling        : true\n"
+        )
+        mix_spin_line = "mix_spin_amp               : 0.5\n"
+        header_mode = "Spin-Orbit Coupling (SOC)"
+    else:
+        spin_block = (
+            "# Scalar-relativistic (SOC off for exact 5 e/atom atomic LDOS in CASTEP 25.100)\n"
+            "spin_polarized             : false\n"
+            "spin_orbit_coupling        : false\n"
+        )
+        mix_spin_line = ""
+        header_mode = "Scalar-Relativistic"
+
     return f"""# ==============================================================================
-# CASTEP 2025 Parameter File: Bi Spin-Orbit Coupling (SOC) + Stress + PDOS
-# Produces .castep (E/F/S), .bands (eigenvalues), and .pdos_bin for orbdos-ingest
+# CASTEP 2025 Parameter File: Bi {header_mode} + Stress + PDOS
+# Produces .castep (E/F/S), .bands (eigenvalues), and .pdos_weights for orbdos-ingest
 # ==============================================================================
 task                       : {task}
 {spectral_task_line}xc_functional              : PBE
 
-# Spin-Orbit Coupling (requires relativistic norm-conserving pseudopotentials)
-spin_treatment             : vector
-spin_orbit_coupling        : true
-
+{spin_block}
 # Forces (automatic in SinglePoint/Spectral) + Stress tensor for NPT MLIP training
 calculate_stress           : true
 calculate_elf              : false
@@ -241,8 +256,7 @@ perc_extra_bands           : {extra_bands_pct}
 mixing_scheme              : Pulay
 mix_history_length         : 20
 mix_charge_amp             : 0.3
-mix_spin_amp               : 0.5
-smearing_scheme            : Gaussian
+{mix_spin_line}smearing_scheme            : Gaussian
 smearing_width             : {smearing_ev:.2f} eV
 elec_energy_tol            : 1e-6 eV
 max_scf_cycles             : {max_scf_cycles}
@@ -340,9 +354,10 @@ if [ -z "$SEED" ]; then
     exit 1
 fi
 
-# Skip already-completed frames (verified .castep + .bands + .pdos_bin + Final energy)
-if [ -s "$RESULTS_DIR/$SEED.pdos_bin" ] && [ -s "$RESULTS_DIR/$SEED.bands" ] && \\
-   [ -s "$RESULTS_DIR/$SEED.castep" ] && grep -q "Final energy" "$RESULTS_DIR/$SEED.castep"; then
+# Skip already-completed frames (verified .castep + .bands + .pdos_weights/.pdos_bin + Final energy)
+if ( [ -s "$RESULTS_DIR/$SEED.pdos_weights" ] || [ -s "$RESULTS_DIR/$SEED.pdos_bin" ] ) && \\
+   [ -s "$RESULTS_DIR/$SEED.bands" ] && [ -s "$RESULTS_DIR/$SEED.castep" ] && \\
+   grep -q "Final energy" "$RESULTS_DIR/$SEED.castep"; then
     echo "[SKIP] $SEED already completed in $RESULTS_DIR"
     exit 0
 fi
@@ -390,17 +405,26 @@ STATUS=$?
 # ==============================================================================
 # 4. Verify Outputs, Archive to results/, and Clean Scratch
 # ==============================================================================
-if [ "$STATUS" -eq 0 ] && [ -s "$RUN_DIR/$SEED.pdos_bin" ] && [ -s "$RUN_DIR/$SEED.bands" ] && \\
+PDOS_SRC=""
+if [ -s "$RUN_DIR/$SEED.pdos_weights" ]; then
+    PDOS_SRC="$RUN_DIR/$SEED.pdos_weights"
+    PDOS_EXT="pdos_weights"
+elif [ -s "$RUN_DIR/$SEED.pdos_bin" ]; then
+    PDOS_SRC="$RUN_DIR/$SEED.pdos_bin"
+    PDOS_EXT="pdos_bin"
+fi
+
+if [ "$STATUS" -eq 0 ] && [ -n "$PDOS_SRC" ] && [ -s "$RUN_DIR/$SEED.bands" ] && \\
    [ -s "$RUN_DIR/$SEED.castep" ] && grep -q "Final energy" "$RUN_DIR/$SEED.castep"; then
-    cp "$RUN_DIR/$SEED.castep"   "$RESULTS_DIR/$SEED.castep"
-    cp "$RUN_DIR/$SEED.bands"    "$RESULTS_DIR/$SEED.bands"
-    cp "$RUN_DIR/$SEED.pdos_bin" "$RESULTS_DIR/$SEED.pdos_bin"
+    cp "$RUN_DIR/$SEED.castep" "$RESULTS_DIR/$SEED.castep"
+    cp "$RUN_DIR/$SEED.bands"  "$RESULTS_DIR/$SEED.bands"
+    cp "$PDOS_SRC"             "$RESULTS_DIR/$SEED.$PDOS_EXT"
     cd "$BASE_DIR" || exit 1
     rm -rf "$RUN_DIR"
-    echo "[OK] Archived $SEED to $RESULTS_DIR and cleaned scratch at $(date)"
+    echo "[OK] Archived $SEED (.$PDOS_EXT) to $RESULTS_DIR and cleaned scratch at $(date)"
     exit 0
 else
-    echo "[FAIL] $SEED failed (exit=$STATUS) or missing .castep/.bands/.pdos_bin."
+    echo "[FAIL] $SEED failed (exit=$STATUS) or missing .castep/.bands/.pdos_weights."
     echo "       Scratch preserved at: $RUN_DIR"
     exit 1
 fi
@@ -459,8 +483,8 @@ STATUS=$?
 
 echo "=== Exit status: $STATUS ==="
 echo "=== Verifying required OrbDOS outputs ==="
-ls -lh "$SEED.castep" "$SEED.bands" "$SEED.pdos_bin" 2>&1 || true
-grep -E "spin-orbit coupling|Final energy|Cartesian components|Stress Tensor" "$SEED.castep" | head -n 15 || true
+ls -lh "$SEED.castep" "$SEED.bands" "$SEED.pdos_weights" "$SEED.pdos_bin" 2>&1 || true
+grep -E "spin-orbit coupling|Final energy|spilling parameter|Cartesian components|Stress Tensor|Total time" "$SEED.castep" | head -n 20 || true
 exit "$STATUS"
 """
 
@@ -583,6 +607,7 @@ def prepare_pipeline(
     extra_bands_pct: int = 40,
     task: str = "SinglePoint",
     finite_basis_corr: str = "none",
+    soc: bool = False,
     kgrid: tuple[int, int, int] = (1, 1, 1),
     spectral_kgrid: tuple[int, int, int] = (1, 1, 1),
     ms_root: str = "/opt/BIOVIA/MaterialsStudio25.1",
@@ -670,6 +695,7 @@ def prepare_pipeline(
             extra_bands_pct=extra_bands_pct,
             task=task,
             finite_basis_corr=finite_basis_corr,
+            soc=soc,
         ),
         encoding="utf-8",
     )
@@ -867,6 +893,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="CASTEP finite_basis_corr mode (default: none; skips 2 extra SCFs)",
     )
     parser.add_argument(
+        "--soc",
+        action="store_true",
+        default=False,
+        help="Enable spin-orbit coupling (default: off; CASTEP 25.100 SOC PDOS zeroes 6s weights)",
+    )
+    parser.add_argument(
         "--kgrid",
         type=int,
         nargs=3,
@@ -924,6 +956,7 @@ def main() -> None:
         extra_bands_pct=args.extra_bands,
         task=args.task,
         finite_basis_corr=args.finite_basis_corr,
+        soc=args.soc,
         kgrid=tuple(args.kgrid),
         spectral_kgrid=tuple(args.spectral_kgrid),
         ms_root=args.ms_root,
