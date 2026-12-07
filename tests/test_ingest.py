@@ -4,12 +4,18 @@ from pathlib import Path
 
 import ase
 import ase.io
+import ase.units
 import numpy as np
 import pytest
 from ase.calculators.singlepoint import SinglePointCalculator
 
 from orbdos.data import get_phase_labels, load_custom_reference_energies, reference_dict_to_tensor
-from orbdos.ingest import fit_reference_energies, ingest_ase_source, write_ase_database
+from orbdos.ingest import (
+    fit_reference_energies,
+    ingest_ase_source,
+    parse_castep_file,
+    write_ase_database,
+)
 
 
 def _make_frame(symbols: str, cell_len: float, energy: float) -> ase.Atoms:
@@ -74,3 +80,73 @@ def test_ice_two_element_e0_fit_and_json_loader(tmp_path: Path) -> None:
     assert loaded[83].item() == pytest.approx(-125.0)
     assert loaded[1].item() == pytest.approx(-13.6)
     assert loaded[8].item() == pytest.approx(-430.0)
+
+
+SAMPLE_CASTEP_FBSC = """
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+    10.0000000     0.0000000     0.0000000        0.6283185  0.0000000  0.0000000
+     0.0000000    10.0000000     0.0000000        0.0000000  0.6283185  0.0000000
+     0.0000000     0.0000000    10.0000000        0.0000000  0.0000000  0.6283185
+
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Bi           1         0.000000   0.000000   0.000000   x
+            x  Bi           2         0.500000   0.500000   0.500000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+Final energy, E             =  -1380.10000000     eV
+Final energy, E             =  -1380.25000000     eV
+Final energy, E             =  -1380.40000000     eV
+ Total energy corrected for finite basis set =  -1380.550000 eV
+
+ ************************** Forces **************************
+ *               Cartesian components (eV/A)                *
+ * -------------------------------------------------------- *
+ *                         x            y            z      *
+ * Bi              1      0.10000     -0.20000      0.30000 *
+ * Bi              2     -0.10000      0.20000     -0.30000 *
+ ************************************************************
+
+ ***************** Stress Tensor *****************
+ *          Cartesian components (GPa)           *
+ * --------------------------------------------- *
+ *             x             y             z     *
+ *  x      1.000000      0.200000      0.300000  *
+ *  y      0.200000     -5.000000     -0.400000  *
+ *  z      0.300000     -0.400000     -5.000000  *
+ *  Pressure:    3.0000                          *
+ *************************************************
+"""
+
+
+def test_parse_castep_file_prefers_corrected_energy_and_parses_stress(tmp_path: Path) -> None:
+    castep_file = tmp_path / "sample.castep"
+    castep_file.write_text(SAMPLE_CASTEP_FBSC, encoding="utf-8")
+
+    parsed = parse_castep_file(castep_file)
+    assert parsed["energy"] == pytest.approx(-1380.55)
+    assert parsed["forces"].shape == (2, 3)
+    assert parsed["forces"][0] == pytest.approx([0.1, -0.2, 0.3])
+
+    expected_voigt = np.array([1.0, -5.0, -5.0, -0.4, 0.3, 0.2]) * ase.units.GPa
+    assert parsed["stress"] is not None
+    assert parsed["stress"] == pytest.approx(expected_voigt, rel=1e-6)
+    pressure_gpa = -float(np.mean(parsed["stress"][:3])) / ase.units.GPa
+    assert pressure_gpa == pytest.approx(3.0, abs=1e-5)
+
+    # Without FBSC line, should pick the last Final energy, E (not the first)
+    no_fbsc = tmp_path / "no_fbsc.castep"
+    no_fbsc.write_text(
+        "\n".join(
+            line
+            for line in SAMPLE_CASTEP_FBSC.splitlines()
+            if "Total energy corrected" not in line
+        ),
+        encoding="utf-8",
+    )
+    assert parse_castep_file(no_fbsc)["energy"] == pytest.approx(-1380.40)

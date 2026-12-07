@@ -101,8 +101,13 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
     assert prep.DEFAULT_BI_5VAL_NCP in cell_text
     assert "kpoint_mp_grid          1 1 1" in cell_text
 
-    # Check SOC + Stress + PDOS .param
+    # Check SOC + Stress + PDOS .param (optimized SinglePoint + no FBSC)
     param_text = (out_dir / "template.param").read_text(encoding="utf-8")
+    assert "task                       : SinglePoint" in param_text
+    assert "spectral_task" not in param_text
+    assert "finite_basis_corr          : none" in param_text
+    assert "fine_grid_scale            : 2.0" in param_text
+    assert "write_cst_esp              : false" in param_text
     assert "spin_treatment             : vector" in param_text
     assert "spin_orbit_coupling        : true" in param_text
     assert "calculate_stress           : true" in param_text

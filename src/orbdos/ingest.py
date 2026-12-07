@@ -23,6 +23,7 @@ import ase
 import ase.data
 import ase.db
 import ase.io
+import ase.units
 import numpy as np
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
@@ -43,7 +44,14 @@ def transform_weights_to_logit(weights: np.ndarray, eps: float = 1e-4) -> np.nda
 
 
 def parse_castep_file(filename: str | Path) -> dict[str, Any]:
-    """Parse lattice, species, positions, energy, and forces from a CASTEP ``.castep`` file."""
+    """Parse lattice, species, positions, energy, forces, and stress from a ``.castep`` file.
+
+    When multiple SCF blocks are present (e.g. from finite basis set correction),
+    prefers the ``Total energy corrected for finite basis set`` value and otherwise
+    uses the final ``Final energy, E`` entry rather than the first sub-cutoff block.
+    Stress is converted from CASTEP GPa into ASE Voigt ``eV/A^3`` order
+    ``[xx, yy, zz, yz, xz, xy]``.
+    """
     with open(filename, encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 
@@ -51,21 +59,26 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
     species: list[str] = []
     coords_frac: list[list[float]] = []
     forces: list[list[float]] = []
-    total_energy: float | None = None
+    stress_rows: list[list[float]] = []
+    final_energy: float | None = None
+    corrected_energy: float | None = None
 
     reading_lattice = False
     reading_positions = False
     reading_forces = False
+    reading_stress = False
 
     for line in lines:
         clean = re.sub(r"\\", "", line).strip()
 
-        if (
-            "Total energy corrected for finite basis set" in clean or "Final energy, E" in clean
-        ) and total_energy is None:
+        if "Total energy corrected for finite basis set" in clean:
             energy_match = re.search(r"=\s+(-?\d+\.\d+)", clean)
             if energy_match:
-                total_energy = float(energy_match.group(1))
+                corrected_energy = float(energy_match.group(1))
+        elif "Final energy, E" in clean:
+            energy_match = re.search(r"=\s+(-?\d+\.\d+)", clean)
+            if energy_match:
+                final_energy = float(energy_match.group(1))
 
         if "Real Lattice(A)" in clean:
             reading_lattice = True
@@ -93,6 +106,7 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
 
         if "Cartesian components (eV/A)" in clean:
             reading_forces = True
+            forces = []
             continue
         if reading_forces:
             if "---" in clean or "x  y  z" in clean:
@@ -104,10 +118,33 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
             if len(parts) >= 4:
                 forces.append([float(parts[-3]), float(parts[-2]), float(parts[-1])])
 
+        if "Cartesian components (GPa)" in clean:
+            reading_stress = True
+            stress_rows = []
+            continue
+        if reading_stress:
+            if "Pressure:" in clean or (len(stress_rows) == 3):
+                reading_stress = False
+                continue
+            if "---" in clean or "x" in clean.split()[:2] and len(clean.replace("*", "").split()) < 4:
+                continue
+            if "*" not in clean:
+                reading_stress = False
+                continue
+            parts = clean.replace("*", "").split()
+            if len(parts) == 4 and parts[0] in {"x", "y", "z"}:
+                stress_rows.append([float(parts[1]), float(parts[2]), float(parts[3])])
+
+    total_energy = corrected_energy if corrected_energy is not None else final_energy
     lattice_np = np.asarray(lattice, dtype=np.float64)
     coords_np = np.asarray(coords_frac, dtype=np.float64)
     positions_abs = coords_np @ lattice_np
     forces_np = np.asarray(forces, dtype=np.float64)
+
+    stress_voigt: np.ndarray | None = None
+    if len(stress_rows) == 3:
+        stress_3x3 = np.asarray(stress_rows, dtype=np.float64) * ase.units.GPa
+        stress_voigt = stress_3x3.reshape(9)[[0, 4, 8, 5, 2, 1]]
 
     return {
         "energy": total_energy,
@@ -115,6 +152,7 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
         "species": species,
         "positions": positions_abs,
         "forces": forces_np,
+        "stress": stress_voigt,
     }
 
 
@@ -194,11 +232,13 @@ def ingest_castep_dir(
         if energy_is_per_atom:
             energy_val = energy_val / len(atoms)
 
-        atoms.calc = SinglePointCalculator(
-            atoms=atoms,
-            energy=energy_val,
-            forces=frame["forces"],
-        )
+        calc_kwargs: dict[str, Any] = {
+            "energy": energy_val,
+            "forces": frame["forces"],
+        }
+        if frame.get("stress") is not None:
+            calc_kwargs["stress"] = frame["stress"]
+        atoms.calc = SinglePointCalculator(atoms=atoms, **calc_kwargs)
 
         data_payload: dict[str, Any] = {}
         if has_electronic:

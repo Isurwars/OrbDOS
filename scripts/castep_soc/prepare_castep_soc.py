@@ -190,21 +190,33 @@ def format_castep_param(
     extra_bands_pct: int = 40,
     smearing_ev: float = 0.1,
     max_scf_cycles: int = 150,
+    task: str = "SinglePoint",
+    finite_basis_corr: str = "none",
 ) -> str:
-    """Generate CASTEP 2025 ``template.param`` for SOC Energy + Forces + Stress + PDOS."""
+    """Generate CASTEP 2025 ``template.param`` for SOC Energy + Forces + Stress + PDOS.
+
+    Defaults to ``task : SinglePoint`` (with ``pdos_calculate_weights : true`` and
+    ``write_bands : true``) and ``finite_basis_corr : none``, avoiding the redundant
+    NSCF Spectral pass (~62% wall time) and 2 extra FBSC SCFs (~11% wall time) when
+    SCF and DOS share the same Gamma-point mesh.
+    """
+    is_spectral = task.strip().lower() == "spectral"
+    spectral_task_line = "spectral_task              : DOS\n" if is_spectral else ""
+    spectral_bands_line = (
+        f"spectral_perc_extra_bands  : {extra_bands_pct}\n" if is_spectral else ""
+    )
     return f"""# ==============================================================================
 # CASTEP 2025 Parameter File: Bi Spin-Orbit Coupling (SOC) + Stress + PDOS
 # Produces .castep (E/F/S), .bands (eigenvalues), and .pdos_bin for orbdos-ingest
 # ==============================================================================
-task                       : Spectral
-spectral_task              : DOS
-xc_functional              : PBE
+task                       : {task}
+{spectral_task_line}xc_functional              : PBE
 
 # Spin-Orbit Coupling (requires relativistic norm-conserving pseudopotentials)
 spin_treatment             : vector
 spin_orbit_coupling        : true
 
-# Forces (automatic in Spectral) + Stress tensor for NPT MLIP training
+# Forces (automatic in SinglePoint/Spectral) + Stress tensor for NPT MLIP training
 calculate_stress           : true
 calculate_elf              : false
 calculate_hirshfeld        : false
@@ -212,19 +224,20 @@ calculate_hirshfeld        : false
 # Electronic DOS / Orbital-projected DOS outputs for OrbDOS LDOSHead
 pdos_calculate_weights     : true
 write_bands                : true
+write_cst_esp              : false
 write_formatted_density    : false
 write_formatted_potential  : false
 write_checkpoint           : none
 num_dump_cycles            : 0
 backup_interval            : 0
 
-# Basis & SCF Convergence (tuned for metallic liquid/amorphous Bi)
+# Basis & SCF Convergence (tuned for metallic liquid/amorphous Bi, NCP)
 cut_off_energy             : {cutoff_ev:.1f} eV
+finite_basis_corr          : {finite_basis_corr}
 grid_scale                 : 2.0
-fine_grid_scale            : 2.5
+fine_grid_scale            : 2.0
 perc_extra_bands           : {extra_bands_pct}
-spectral_perc_extra_bands  : {extra_bands_pct}
-metals_method              : dm
+{spectral_bands_line}metals_method              : dm
 mixing_scheme              : Pulay
 mix_history_length         : 20
 mix_charge_amp             : 0.3
@@ -568,6 +581,8 @@ def prepare_pipeline(
     pot_string: str = DEFAULT_BI_5VAL_NCP,
     cutoff_ev: float = 480.0,
     extra_bands_pct: int = 40,
+    task: str = "SinglePoint",
+    finite_basis_corr: str = "none",
     kgrid: tuple[int, int, int] = (1, 1, 1),
     spectral_kgrid: tuple[int, int, int] = (1, 1, 1),
     ms_root: str = "/opt/BIOVIA/MaterialsStudio25.1",
@@ -650,7 +665,12 @@ def prepare_pipeline(
 
     # Write template.param
     (out_dir / "template.param").write_text(
-        format_castep_param(cutoff_ev=cutoff_ev, extra_bands_pct=extra_bands_pct),
+        format_castep_param(
+            cutoff_ev=cutoff_ev,
+            extra_bands_pct=extra_bands_pct,
+            task=task,
+            finite_basis_corr=finite_basis_corr,
+        ),
         encoding="utf-8",
     )
 
@@ -835,6 +855,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cutoff", type=float, default=480.0, help="Plane-wave cut_off_energy in eV (default: 480.0)")
     parser.add_argument("--extra-bands", type=int, default=40, help="perc_extra_bands for conduction DOS (default: 40)")
     parser.add_argument(
+        "--task",
+        choices=("SinglePoint", "Spectral"),
+        default="SinglePoint",
+        help="CASTEP task (default: SinglePoint; avoids redundant NSCF pass at Gamma)",
+    )
+    parser.add_argument(
+        "--finite-basis-corr",
+        choices=("none", "automatic"),
+        default="none",
+        help="CASTEP finite_basis_corr mode (default: none; skips 2 extra SCFs)",
+    )
+    parser.add_argument(
         "--kgrid",
         type=int,
         nargs=3,
@@ -890,6 +922,8 @@ def main() -> None:
         pot_string=pot_string,
         cutoff_ev=args.cutoff,
         extra_bands_pct=args.extra_bands,
+        task=args.task,
+        finite_basis_corr=args.finite_basis_corr,
         kgrid=tuple(args.kgrid),
         spectral_kgrid=tuple(args.spectral_kgrid),
         ms_root=args.ms_root,
