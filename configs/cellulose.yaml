@@ -19,7 +19,7 @@ ldos:
   smooth_l1_beta: 0.01
 
 model:
-  base_model: orb_v3_direct_inf_omat
+  base_model: orb_v3_conservative_omol
   precision: float32-high
   latent_dim: 256
   trainable_reference_energies: false
@@ -36,8 +36,8 @@ loss:
   use_variance_scaling: false
 
 data:
-  batch_size: 8
-  eval_batch_size: 16
+  batch_size: 2
+  eval_batch_size: 2
   num_workers: 2
   val_fraction: 0.1
   num_folds: 1
@@ -58,7 +58,7 @@ training:
   scheduler: cosine
   warmup_epochs: 3
   clip_grad: 1.0
-  accumulation_steps: 1
+  accumulation_steps: 4
   early_stopping_patience: 15
   early_stopping_min_delta: 1.0e-4
   eval_every: 1

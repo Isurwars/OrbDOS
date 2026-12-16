@@ -3,7 +3,7 @@ material:
   elements: ["Bi"]
   phases: ["crystalline", "amorphous", "liquid"]
   data_path: data/bismuth.db
-  reference_energies_path: null
+  reference_energies_path: configs/bismuth_refs.json
   auto_fit_reference_energies: true
 
 ldos:
@@ -12,14 +12,14 @@ ldos:
   e_max: 10.0
   num_bins: 256
   sigma: 0.15
-  hidden_dim: 1024
-  dropout: 0.0
+  hidden_dim: 512
+  dropout: 0.1
   beta: 2.0
   integral_weight: 0.1
   smooth_l1_beta: 0.01
 
 model:
-  base_model: orb_v3_direct_inf_omat
+  base_model: orb_v3_conservative_20_omat
   precision: float32-high
   latent_dim: 256
   trainable_reference_energies: false
@@ -36,8 +36,8 @@ loss:
   use_variance_scaling: true
 
 data:
-  batch_size: 8
-  eval_batch_size: 16
+  batch_size: 1
+  eval_batch_size: 1
   num_workers: 2
   val_fraction: 0.1
   num_folds: 5
@@ -58,7 +58,7 @@ training:
   scheduler: cosine
   warmup_epochs: 5
   clip_grad: 1.0
-  accumulation_steps: 1
+  accumulation_steps: 8
   early_stopping_patience: 20
   early_stopping_min_delta: 1.0e-4
   eval_every: 1

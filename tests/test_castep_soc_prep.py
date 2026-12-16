@@ -120,19 +120,35 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
     assert "spin_treatment             : vector" in soc_param
     assert "spin_orbit_coupling        : true" in soc_param
 
-    # Check Beowulf SLURM scripts preserve MS 25.1 MPI workaround, %1 throttling, and .pdos_weights support
+    # Check unified multi-partition SLURM script (64_cores,128_cores, --exclusive, dynamic $SLURM_CPUS_ON_NODE)
+    unified_sh = (out_dir / "submit_unified_array.sh").read_text(encoding="utf-8")
+    assert "#SBATCH --partition=64_cores,128_cores" in unified_sh
+    assert "#SBATCH --exclusive" in unified_sh
+    assert "#SBATCH --ntasks-per-node" not in unified_sh
+    assert "#SBATCH --nodelist=" not in unified_sh
+    assert "#SBATCH --array=1-3%2" in unified_sh
+    assert "all_seeds.txt" in unified_sh
+    assert 'NP="${SLURM_CPUS_ON_NODE:-$(nproc)}"' in unified_sh
+    assert 'export SLURM_NTASKS="$NP"' in unified_sh
+    assert 'export SLURM_TASKS_PER_NODE="$NP"' in unified_sh
+    assert '"$CASTEP_BIN" -np "$NP" "$SEED"' in unified_sh
+    assert "CreateMachineFile.pl" in unified_sh
+    assert 'I_MPI_HYDRA_BOOTSTRAP="fork"' in unified_sh
+    assert 'I_MPI_FABRICS="shm"' in unified_sh
+    assert "unset SLURM_JOB_NODELIST" in unified_sh
+    assert ".pdos_weights" in unified_sh
+    assert "[SKIP]" in unified_sh
+
+    all_seeds = (out_dir / "all_seeds.txt").read_text(encoding="utf-8").splitlines()
+    assert len(all_seeds) == 3
+
+    # Check legacy per-tier fallback scripts preserve MS 25.1 MPI workaround and drop node08 pin by default
     std32_sh = (out_dir / "submit_standard_32_array.sh").read_text(encoding="utf-8")
     assert "#SBATCH --partition=32_cores" in std32_sh
     assert "#SBATCH --ntasks-per-node=32" in std32_sh
     assert "#SBATCH --array=1-1%1" in std32_sh
     assert "standard_32_seeds.txt" in std32_sh
-    assert "CreateMachineFile.pl" in std32_sh
-    assert 'I_MPI_HYDRA_BOOTSTRAP="fork"' in std32_sh
-    assert 'I_MPI_FABRICS="shm"' in std32_sh
-    assert "unset SLURM_JOB_NODELIST" in std32_sh
     assert "RunCASTEP.sh" in std32_sh
-    assert ".pdos_weights" in std32_sh
-    assert "[SKIP]" in std32_sh
 
     std64_sh = (out_dir / "submit_standard_64_array.sh").read_text(encoding="utf-8")
     assert "#SBATCH --partition=64_cores" in std64_sh
@@ -142,15 +158,13 @@ def test_prepare_pipeline_tiers_and_soc_outputs(tmp_path: Path) -> None:
 
     lrg_sh = (out_dir / "submit_large_array.sh").read_text(encoding="utf-8")
     assert "#SBATCH --partition=64_cores" in lrg_sh
-    assert "#SBATCH --nodelist=node08" in lrg_sh
+    assert "#SBATCH --nodelist=" not in lrg_sh
     assert "#SBATCH --ntasks-per-node=64" in lrg_sh
     assert "#SBATCH --array=1-1%1" in lrg_sh
 
     submit_all_sh = (out_dir / "submit_all.sh").read_text(encoding="utf-8")
-    assert "submit_standard_32_array.sh" in submit_all_sh
-    assert "submit_standard_64_array.sh" in submit_all_sh
-    assert "--dependency=afterany:" in submit_all_sh
-    assert "submit_large_array.sh" in submit_all_sh
+    assert "submit_unified_array.sh" in submit_all_sh
+    assert "--dependency=afterany:" not in submit_all_sh
 
     smoke_sh = (out_dir / "submit_smoke_test.sh").read_text(encoding="utf-8")
     assert 'SEED="frame_small_0000_2atoms"' in smoke_sh

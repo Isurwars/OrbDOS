@@ -24,6 +24,7 @@ from torch.utils.data import (
     RandomSampler,
     Subset,
     SubsetRandomSampler,
+    WeightedRandomSampler,
 )
 
 from orbdos.config import LDOSConfig
@@ -339,6 +340,7 @@ def build_train_loader(
     local_cutoff: float = 6.0,
     ref_energies: torch.Tensor | None = None,
     local_pbc: bool = True,
+    sample_weights: list[float] | None = None,
     **kwargs: Any,
 ) -> DataLoader:
     """Build the training ``DataLoader`` from an ASE SQLite database."""
@@ -362,6 +364,11 @@ def build_train_loader(
             indices=train_indices,
         )
         sampler: Any = RandomSampler(dataset)
+    elif sample_weights is not None:
+        if train_indices is not None:
+            dataset = Subset(dataset, train_indices)
+        weights_tensor = torch.as_tensor(sample_weights, dtype=torch.double)
+        sampler = WeightedRandomSampler(weights_tensor, num_samples=len(weights_tensor), replacement=True)
     else:
         sampler = SubsetRandomSampler(train_indices) if train_indices is not None else RandomSampler(dataset)
 

@@ -48,40 +48,79 @@ def build_optimizer(
     ldos_head: LDOSHead | None,
     cfg: OrbDOSConfig,
 ) -> torch.optim.Optimizer:
-    """Build Adam optimizer with separate reference, backbone, and head parameter groups."""
+    """Build AdamW optimizer with separate reference, backbone, and head parameter groups.
+
+    Uses ``weight_decay=1e-4`` on 2D+ ``LDOSHead`` weight matrices and ``0.0`` on
+    biases, LayerNorms, backbone weights, and reference energies. Keeps
+    ``backbone_lr`` as the scheduler base LR even when the backbone starts frozen
+    (gating is controlled via ``param.requires_grad``).
+    """
     params: list[dict[str, Any]] = []
     ref_params: list[torch.nn.Parameter] = []
 
     if cfg.model.trainable_reference_energies and hasattr(model, "heads") and "energy" in model.heads:
         ref_params = list(model.heads["energy"].reference.parameters())
-        params.append({"params": ref_params, "lr": 0.05, "name": "reference_energies"})
+        params.append({"params": ref_params, "lr": 0.05, "weight_decay": 0.0, "name": "reference_energies"})
 
     ref_param_set = set(ref_params)
-    head_params: list[torch.nn.Parameter] = list(ldos_head.parameters()) if ldos_head is not None else []
+    ldos_decay_params: list[torch.nn.Parameter] = []
+    ldos_no_decay_params: list[torch.nn.Parameter] = []
+    if ldos_head is not None:
+        for p in ldos_head.parameters():
+            if p.ndim >= 2:
+                ldos_decay_params.append(p)
+            else:
+                ldos_no_decay_params.append(p)
+
+    has_physics = (
+        cfg.loss.energy_weight > 0.0 or cfg.loss.forces_weight > 0.0 or cfg.loss.stress_weight > 0.0
+    )
+    orb_head_params: list[torch.nn.Parameter] = []
     if hasattr(model, "heads"):
         for head_name, head in model.heads.items():
+            if not has_physics:
+                for p in head.parameters():
+                    p.requires_grad = False
+                continue
             if head_name == "energy" and ref_param_set:
-                head_params.extend([p for p in head.parameters() if p not in ref_param_set])
+                orb_head_params.extend([p for p in head.parameters() if p not in ref_param_set])
             else:
-                head_params.extend(list(head.parameters()))
+                orb_head_params.extend(list(head.parameters()))
 
-    head_param_set = set(head_params).union(ref_param_set)
+    head_param_set = set(ldos_decay_params).union(ldos_no_decay_params, orb_head_params, ref_param_set)
 
     include_backbone = (not cfg.model.freeze_backbone) or (cfg.model.unfreeze_epoch is not None)
     if include_backbone:
-        init_backbone_lr = (
-            0.0
-            if (cfg.model.freeze_backbone and cfg.model.unfreeze_epoch is not None and cfg.model.unfreeze_epoch > 0)
-            else cfg.training.backbone_lr
-        )
         backbone_params = [p for p in model.parameters() if p not in head_param_set]
         if backbone_params:
-            params.append({"params": backbone_params, "lr": init_backbone_lr, "name": "backbone"})
+            if cfg.model.freeze_backbone:
+                for p in backbone_params:
+                    p.requires_grad = False
+            params.append(
+                {
+                    "params": backbone_params,
+                    "lr": cfg.training.backbone_lr,
+                    "weight_decay": 0.0,
+                    "name": "backbone",
+                }
+            )
+    elif cfg.model.freeze_backbone:
+        for p in model.parameters():
+            if p not in head_param_set:
+                p.requires_grad = False
 
-    if head_params:
-        params.append({"params": head_params, "lr": cfg.training.lr, "name": "heads"})
+    if orb_head_params:
+        params.append({"params": orb_head_params, "lr": cfg.training.lr, "weight_decay": 0.0, "name": "orb_heads"})
+    if ldos_decay_params:
+        params.append(
+            {"params": ldos_decay_params, "lr": cfg.training.lr, "weight_decay": 1e-4, "name": "ldos_head_decay"}
+        )
+    if ldos_no_decay_params:
+        params.append(
+            {"params": ldos_no_decay_params, "lr": cfg.training.lr, "weight_decay": 0.0, "name": "ldos_head_no_decay"}
+        )
 
-    return torch.optim.Adam(params)
+    return torch.optim.AdamW(params)
 
 
 def build_scheduler(
@@ -388,12 +427,17 @@ def train_one_epoch(
                     pred_stress = out.get("stress")
                 node_features = out["node_features"]
             else:
-                node_features = model.model(batch)["node_features"]
+                if cfg.model.freeze_backbone:
+                    with torch.no_grad():
+                        node_features = model.model(batch)["node_features"].detach()
+                else:
+                    node_features = model.model(batch)["node_features"]
                 pred_energy = pred_forces = pred_stress = None
 
             # 1. Optional Atomic LDOS loss
             if cfg.ldos.enabled and cfg.loss.ldos_weight > 0.0 and ldos_head is not None and "ldos" in batch.node_targets:
-                pred_ldos = ldos_head(node_features)
+                atomic_nums = getattr(batch, "atomic_numbers", None)
+                pred_ldos = ldos_head(node_features, atomic_numbers=atomic_nums)
                 ldos_loss, ldos_diag = compute_ldos_loss(
                     pred_ldos,
                     batch.node_targets["ldos"],
@@ -553,6 +597,7 @@ def evaluate_model(
     max_eval_samples: int | None = None,
     eval_batch_size: int = 16,
     num_workers: int = 2,
+    ldos_only: bool = False,
 ) -> dict[str, float]:
     """Evaluate model across validation frames and return streaming metrics."""
     model.eval()
@@ -589,7 +634,11 @@ def evaluate_model(
         if max_eval_samples is not None and processed >= max_eval_samples:
             break
         batch = batch.to(device)
-        if is_conservative_model:
+        if ldos_only:
+            with torch.no_grad():
+                node_features = model.model(batch)["node_features"]
+                pred_energy = pred_forces = pred_stress = None
+        elif is_conservative_model:
             with torch.set_grad_enabled(True):
                 batch.positions.requires_grad_(True)
                 out = model(batch)
@@ -608,7 +657,7 @@ def evaluate_model(
                 node_features = out["node_features"]
 
         with torch.no_grad():
-            if "energy" in batch.system_targets:
+            if pred_energy is not None and "energy" in batch.system_targets:
                 abs_e = model.heads["energy"].absolute_energy(pred_energy, batch, fp64=False)
                 pred_e_pa = abs_e / batch.n_node
                 true_e_pa = batch.system_targets["energy"] / batch.n_node
@@ -626,7 +675,8 @@ def evaluate_model(
                 stress_metric.update(batch.system_targets["stress"], pred_stress)
 
             if ldos_head is not None and "ldos" in batch.node_targets:
-                pred_ldos = ldos_head(node_features)
+                atomic_nums = getattr(batch, "atomic_numbers", None)
+                pred_ldos = ldos_head(node_features, atomic_numbers=atomic_nums)
                 true_ldos = batch.node_targets["ldos"]
                 ldos_metric.update(true_ldos, pred_ldos)
                 if ldos_sampler is not None:

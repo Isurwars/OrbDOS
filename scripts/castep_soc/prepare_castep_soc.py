@@ -6,13 +6,14 @@ Generates:
     and relativistic norm-conserving pseudopotential (NCP) definitions required for SOC.
   - A ``template.param`` configured for Spin-Orbit Coupling (``spin_treatment : vector``,
     ``spin_orbit_coupling : true``), Energy + Forces + Stress, and Spectral PDOS/bands.
-  - Two-phase seed lists (``standard_seeds.txt`` split into ``standard_32_seeds.txt`` and
-    ``standard_64_seeds.txt`` for <=256 atoms, plus ``large_seeds.txt`` for >256 atoms)
-    and ``manifest.csv`` tracking every extracted frame.
-  - Resumable Beowulf SLURM job-array scripts (``submit_standard_32_array.sh``,
-    ``submit_standard_64_array.sh``, ``submit_large_array.sh`` pinned to a high-RAM node,
-    and chained launcher ``submit_all.sh``) plus a 1-frame ``submit_smoke_test.sh``
-    preserving the Materials Studio 25.1 Intel MPI/SLURM workaround.
+  - Unified multi-partition seed list (``all_seeds.txt``) plus tier seed lists
+    (``standard_seeds.txt``, ``standard_32_seeds.txt``, ``standard_64_seeds.txt``,
+    ``large_seeds.txt``) and ``manifest.csv`` tracking every extracted frame.
+  - Resumable Beowulf SLURM job-array scripts: ``submit_unified_array.sh``
+    (``--partition=64_cores,128_cores --exclusive`` with dynamic ``$SLURM_CPUS_ON_NODE``
+    ranks and ``%2`` concurrency), launcher ``submit_all.sh``, per-tier fallback scripts,
+    and a 1-frame ``submit_smoke_test.sh`` preserving the Materials Studio 25.1 Intel
+    MPI/SLURM workaround.
 """
 
 from __future__ import annotations
@@ -313,22 +314,43 @@ def _split_standard_seeds(
 def _render_slurm_array_script(
     job_name: str,
     partition: str,
-    ntasks: int,
+    ntasks: int | None,
     seed_list_name: str,
     num_seeds: int,
     max_concurrent: int,
     ms_root: str,
     nodelist: str | None = None,
+    exclusive: bool = False,
 ) -> str:
     """Render a resumable Beowulf SLURM job-array script using MS 25.1 RunCASTEP.sh."""
     array_spec = f"1-{max(num_seeds, 1)}%{max_concurrent}"
     nodelist_line = f"#SBATCH --nodelist={nodelist}\n" if nodelist else ""
+    if exclusive:
+        resource_lines = "#SBATCH --exclusive\n"
+        np_setup = (
+            'NP="${SLURM_CPUS_ON_NODE:-$(nproc)}"\n'
+            'export SLURM_NTASKS="$NP"\n'
+            'export SLURM_TASKS_PER_NODE="$NP"\n'
+            'perl "$MS_ROOT/etc/Gateway/root_default/dsd/commands/queues/SLURM/CreateMachineFile.pl" '
+            '> "$RUN_DIR/machines.LINUX" || true\n'
+            'if [ "$(wc -l < "$RUN_DIR/machines.LINUX" 2>/dev/null || echo 0)" -ne "$NP" ]; then\n'
+            '    for ((i=0; i<NP; i++)); do hostname; done > "$RUN_DIR/machines.LINUX"\n'
+            "fi"
+        )
+    else:
+        fixed_np = ntasks if ntasks is not None else 64
+        resource_lines = f"#SBATCH --ntasks-per-node={fixed_np}\n"
+        np_setup = (
+            f"NP={fixed_np}\n"
+            'perl "$MS_ROOT/etc/Gateway/root_default/dsd/commands/queues/SLURM/CreateMachineFile.pl" '
+            '> "$RUN_DIR/machines.LINUX"'
+        )
+
     return f"""#!/bin/bash
 #SBATCH --job-name={job_name}
 #SBATCH --partition={partition}
 #SBATCH --nodes=1
-{nodelist_line}#SBATCH --ntasks-per-node={ntasks}
-#SBATCH --time=UNLIMITED
+{nodelist_line}{resource_lines}#SBATCH --time=UNLIMITED
 #SBATCH --array={array_spec}
 #SBATCH --output=logs/{job_name}_%A_%a.out
 #SBATCH --error=logs/{job_name}_%A_%a.err
@@ -378,13 +400,14 @@ fi
 RUN_DIR="$BASE_DIR/scratch/run_${{SEED}}"
 mkdir -p "$RUN_DIR"
 
-perl "$MS_ROOT/etc/Gateway/root_default/dsd/commands/queues/SLURM/CreateMachineFile.pl" > "$RUN_DIR/machines.LINUX"
+{np_setup}
 
 export I_MPI_HYDRA_BOOTSTRAP="fork"
 export I_MPI_FABRICS="shm"
 unset SLURM_JOB_NODELIST
 unset SLURM_NODELIST
 unset SLURM_TASKS_PER_NODE
+unset SLURM_NTASKS
 
 CASTEP_BIN="$MS_ROOT/etc/CASTEP/bin/RunCASTEP.sh"
 
@@ -395,11 +418,11 @@ cd "$RUN_DIR" || exit 1
 export DATA_MACHINES="$RUN_DIR/machines.LINUX"
 
 echo "=============================================================================="
-echo " Host: $(hostname) | Task: ${{SLURM_ARRAY_TASK_ID}} | Seed: $SEED | NP: {ntasks}"
+echo " Host: $(hostname) | Task: ${{SLURM_ARRAY_TASK_ID}} | Seed: $SEED | NP: $NP"
 echo " Started: $(date)"
 echo "=============================================================================="
 
-"$CASTEP_BIN" -np {ntasks} "$SEED"
+"$CASTEP_BIN" -np "$NP" "$SEED"
 STATUS=$?
 
 # ==============================================================================
@@ -490,47 +513,25 @@ exit "$STATUS"
 
 
 def _render_submit_all_script(
-    n_std_32: int,
-    n_std_64: int,
-    n_large: int,
-    large_nodelist: str | None,
+    n_total: int,
+    unified_partition: str,
+    unified_max_concurrent: int,
 ) -> str:
-    """Render a two-phase SLURM launcher that chains large cells after small cells."""
-    node_desc = f" on {large_nodelist}" if large_nodelist else ""
+    """Render a unified multi-partition SLURM launcher with no cross-partition dependency gate."""
     return f"""#!/bin/bash
 # ==============================================================================
-# Two-Phase Beowulf SLURM Launcher
-#   Phase 1: Small cells (<=256 atoms) across 1x 32_cores + 1x 64_cores
-#   Phase 2: Large cells (>256 atoms){node_desc}, started AFTER Phase 1 ends
+# Unified Multi-Partition Beowulf SLURM Launcher
+#   Dispatches all frames across {unified_partition} (--exclusive, %{unified_max_concurrent})
+#   with dynamic MPI rank count ($SLURM_CPUS_ON_NODE) and automatic [SKIP] resume.
 # ==============================================================================
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 cd "$BASE_DIR"
 
-PHASE1_DEPS=()
-
-if [ "{n_std_32}" -gt 0 ]; then
-    JOB_STD32=$(sbatch --parsable submit_standard_32_array.sh)
-    echo "[Phase 1] Submitted 32_cores small-cell array ({n_std_32} frames): JobID=$JOB_STD32"
-    PHASE1_DEPS+=("$JOB_STD32")
-fi
-
-if [ "{n_std_64}" -gt 0 ]; then
-    JOB_STD64=$(sbatch --parsable submit_standard_64_array.sh)
-    echo "[Phase 1] Submitted 64_cores small-cell array ({n_std_64} frames): JobID=$JOB_STD64"
-    PHASE1_DEPS+=("$JOB_STD64")
-fi
-
-if [ "{n_large}" -gt 0 ]; then
-    if [ "${{#PHASE1_DEPS[@]}}" -gt 0 ]; then
-        DEP_STR=$(IFS=:; echo "${{PHASE1_DEPS[*]}}")
-        JOB_LRG=$(sbatch --parsable --dependency=afterany:"$DEP_STR" submit_large_array.sh)
-        echo "[Phase 2] Submitted large-cell array ({n_large} frames{node_desc}): JobID=$JOB_LRG (afterany:$DEP_STR)"
-    else
-        JOB_LRG=$(sbatch --parsable submit_large_array.sh)
-        echo "[Phase 2] Submitted large-cell array ({n_large} frames{node_desc}): JobID=$JOB_LRG"
-    fi
+if [ "{n_total}" -gt 0 ]; then
+    JOB_ID=$(sbatch --parsable submit_unified_array.sh)
+    echo "[Unified] Submitted {n_total} frames to {unified_partition} (--exclusive, %{unified_max_concurrent}): JobID=$JOB_ID"
 fi
 
 echo "Monitor with: squeue -u $USER"
@@ -539,21 +540,20 @@ echo "Monitor with: squeue -u $USER"
 
 def _render_cluster_readme(
     out_dir: Path,
-    n_std_32: int,
-    n_std_64: int,
+    n_total: int,
+    n_std: int,
     n_large: int,
     smoke_seed: str,
-    large_nodelist: str | None,
+    unified_partition: str,
+    unified_max_concurrent: int,
 ) -> str:
     """Generate cluster deployment instructions."""
-    node_note = f", pinned to `{large_nodelist}` (1 TB RAM)" if large_nodelist else ""
-    return f"""# Beowulf CASTEP 2025 SOC + PDOS Pipeline
+    return f"""# Beowulf CASTEP 2025 PDOS Pipeline
 
 Generated from `.arc`/`.car` trajectories:
-- **Phase 1 — Small cells (`<=256` atoms, 1× `32_cores` + 1× `64_cores`)**:
-  - `32_cores` (`submit_standard_32_array.sh`, `%1`): {n_std_32} frames (`standard_32_seeds.txt`)
-  - `64_cores` (`submit_standard_64_array.sh`, `%1`): {n_std_64} frames (`standard_64_seeds.txt`)
-- **Phase 2 — Large cells (`>256` atoms, `64_cores`{node_note}, `%1`)**: {n_large} frames (`large_seeds.txt`), chained via `--dependency=afterany` after Phase 1 completes.
+- **Unified multi-partition array (`submit_unified_array.sh`)**: {n_total} frames (`all_seeds.txt`: {n_std} standard `<=256` atoms + {n_large} large `>256` atoms)
+  - Targets `--partition={unified_partition}`, `--nodes=1`, `--exclusive`, `--array=1-{max(n_total, 1)}%{unified_max_concurrent}`.
+  - Dynamically uses all cores on whichever node is allocated (`NP=${{SLURM_CPUS_ON_NODE:-$(nproc)}}`: 64 ranks on `64_cores`, 128 ranks on `128_cores`) with full node RAM and no `32_cores` or `node08` pin bottleneck.
 - **Smoke-test seed (smallest cell)**: `{smoke_seed}`
 
 ## 1. Sync to Beowulf Cluster (`zerg`)
@@ -562,24 +562,23 @@ rsync -av --progress {out_dir}/ root@zerg:/opt/bismuth_soc/
 ```
 
 ## 2. Run 1-Frame Smoke Test First
-Verify CASTEP 2025 accepts the 5-valence Bi OTFG NCP string + SOC + Stress + PDOS:
+Verify CASTEP 2025 accepts the 5-valence Bi OTFG NCP string + Stress + PDOS:
 ```bash
 cd /opt/bismuth_soc
 sbatch submit_smoke_test.sh
 ```
 Check `logs/smoke_test_<jobid>.out` for:
-- `spin-orbit coupling : on`
 - `Final energy`
 - `Cartesian components (eV/A)` and `Stress Tensor`
-- Non-empty `.bands` and `.pdos_bin`
+- Non-empty `.bands` and `.pdos_weights` (or `.pdos_bin`)
 
 *(If you want the built-in 15-valence Bi NCP instead, re-run `prepare_castep_soc.py --use-default-ncp --cutoff 650`.)*
 
-## 3. Launch Two-Phase Resumable SLURM Pipeline
+## 3. Launch Unified Resumable SLURM Pipeline
 ```bash
 ./submit_all.sh
 ```
-This submits Phase 1 across 1× `32_cores` node + 1× `64_cores` node (`%1` each) and queues Phase 2 (`submit_large_array.sh`{node_note}) to start automatically after all Phase 1 small-cell jobs finish. All scripts skip already-completed frames in `results/` and delete scratch directories only after verifying `.castep` + `.bands` + `.pdos_bin`.
+This submits `submit_unified_array.sh` across `{unified_partition}` (`--exclusive`, `%{unified_max_concurrent}`). Every task automatically skips already-completed frames in `results/` and deletes scratch directories only after verifying `.castep` + `.bands` + `.pdos_weights`/`.pdos_bin`.
 
 ## 4. Ingest Results into OrbDOS
 Copy `results/` back locally and ingest into `data/bismuth.db`:
@@ -611,11 +610,13 @@ def prepare_pipeline(
     kgrid: tuple[int, int, int] = (1, 1, 1),
     spectral_kgrid: tuple[int, int, int] = (1, 1, 1),
     ms_root: str = "/opt/BIOVIA/MaterialsStudio25.1",
+    unified_partition: str = "64_cores,128_cores",
+    unified_max_concurrent: int = 2,
     standard_partition: str = "32_cores",
     standard_ntasks: int = 32,
     large_partition: str = "64_cores",
     large_ntasks: int = 64,
-    large_nodelist: str | None = "node08",
+    large_nodelist: str | None = None,
     max_concurrent: int = 1,
 ) -> dict[str, int]:
     """Parse all ``.arc`` and ``.car`` files in ``input_dir`` and write CASTEP SOC job bundle."""
@@ -700,11 +701,16 @@ def prepare_pipeline(
         encoding="utf-8",
     )
 
-    # Split standard-tier seeds across 1x 32-core and 1x 64-core nodes
+    # Split standard-tier seeds across 1x 32-core and 1x 64-core nodes (legacy/fallback)
     standard_seeds = [seed for seed, _ in standard_entries]
     standard_32_seeds, standard_64_seeds = _split_standard_seeds(standard_entries)
+    all_seeds = standard_seeds + large_seeds
 
     # Write seed lists
+    (out_dir / "all_seeds.txt").write_text(
+        "\n".join(all_seeds) + ("\n" if all_seeds else ""),
+        encoding="utf-8",
+    )
     (out_dir / "standard_seeds.txt").write_text(
         "\n".join(standard_seeds) + ("\n" if standard_seeds else ""),
         encoding="utf-8",
@@ -741,7 +747,24 @@ def prepare_pipeline(
         writer.writeheader()
         writer.writerows(manifest_rows)
 
-    # Write SLURM submission scripts (Phase 1: 1x 32_cores + 1x 64_cores; Phase 2: node08)
+    # Write primary unified multi-partition SLURM array script (64_cores,128_cores, --exclusive)
+    unified_script = out_dir / "submit_unified_array.sh"
+    unified_script.write_text(
+        _render_slurm_array_script(
+            job_name="bi_soc_all",
+            partition=unified_partition,
+            ntasks=None,
+            seed_list_name="all_seeds.txt",
+            num_seeds=len(all_seeds),
+            max_concurrent=unified_max_concurrent,
+            ms_root=ms_root,
+            exclusive=True,
+        ),
+        encoding="utf-8",
+    )
+    _make_executable(unified_script)
+
+    # Write per-tier fallback SLURM submission scripts
     std32_script = out_dir / "submit_standard_32_array.sh"
     std32_script.write_text(
         _render_slurm_array_script(
@@ -791,10 +814,9 @@ def prepare_pipeline(
     submit_all_script = out_dir / "submit_all.sh"
     submit_all_script.write_text(
         _render_submit_all_script(
-            n_std_32=len(standard_32_seeds),
-            n_std_64=len(standard_64_seeds),
-            n_large=len(large_seeds),
-            large_nodelist=large_nodelist,
+            n_total=len(all_seeds),
+            unified_partition=unified_partition,
+            unified_max_concurrent=unified_max_concurrent,
         ),
         encoding="utf-8",
     )
@@ -817,11 +839,12 @@ def prepare_pipeline(
     (out_dir / "README_CLUSTER.md").write_text(
         _render_cluster_readme(
             out_dir=out_dir,
-            n_std_32=len(standard_32_seeds),
-            n_std_64=len(standard_64_seeds),
+            n_total=len(all_seeds),
+            n_std=len(standard_seeds),
             n_large=len(large_seeds),
             smoke_seed=smoke_seed,
-            large_nodelist=large_nodelist,
+            unified_partition=unified_partition,
+            unified_max_concurrent=unified_max_concurrent,
         ),
         encoding="utf-8",
     )
@@ -920,6 +943,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="/opt/BIOVIA/MaterialsStudio25.1",
         help="Materials Studio root path on the Beowulf cluster",
     )
+    parser.add_argument(
+        "--unified-partition",
+        type=str,
+        default="64_cores,128_cores",
+        help="Comma-separated SLURM partitions for unified --exclusive array (default: 64_cores,128_cores)",
+    )
+    parser.add_argument(
+        "--unified-max-concurrent",
+        type=int,
+        default=2,
+        help="Max concurrent SLURM array tasks for unified array (default: 2)",
+    )
     parser.add_argument("--standard-partition", type=str, default="32_cores")
     parser.add_argument("--standard-ntasks", type=int, default=32)
     parser.add_argument("--large-partition", type=str, default="64_cores")
@@ -927,14 +962,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--large-nodelist",
         type=str,
-        default="node08",
-        help="Target high-RAM node for Phase 2 large cells (default: node08; pass '' to disable)",
+        default="",
+        help="Optional node pin for legacy submit_large_array.sh (default: '' = unpinned)",
     )
     parser.add_argument(
         "--max-concurrent",
         type=int,
         default=1,
-        help="Max concurrent SLURM array tasks per partition array (default: 1)",
+        help="Max concurrent SLURM array tasks for legacy per-tier arrays (default: 1)",
     )
     return parser
 
@@ -960,6 +995,8 @@ def main() -> None:
         kgrid=tuple(args.kgrid),
         spectral_kgrid=tuple(args.spectral_kgrid),
         ms_root=args.ms_root,
+        unified_partition=args.unified_partition,
+        unified_max_concurrent=args.unified_max_concurrent,
         standard_partition=args.standard_partition,
         standard_ntasks=args.standard_ntasks,
         large_partition=args.large_partition,
@@ -968,11 +1005,10 @@ def main() -> None:
         max_concurrent=args.max_concurrent,
     )
     print(
-        f"Prepared {summary['total_generated']} CASTEP SOC jobs "
-        f"(Phase 1: {summary['standard_32_frames']} on {args.standard_partition} + "
-        f"{summary['standard_64_frames']} on {args.large_partition}; "
-        f"Phase 2: {summary['large_frames']} large > {args.large_atom_threshold} atoms"
-        f"{f' on {large_nodelist}' if large_nodelist else ''}) "
+        f"Prepared {summary['total_generated']} CASTEP jobs "
+        f"(Unified: {args.unified_partition} --exclusive %{args.unified_max_concurrent}; "
+        f"{summary['standard_frames']} standard <= {args.large_atom_threshold} atoms + "
+        f"{summary['large_frames']} large > {args.large_atom_threshold} atoms) "
         f"from {summary['total_scanned']} frames across {summary['input_files']} files -> {args.out_dir}"
     )
 

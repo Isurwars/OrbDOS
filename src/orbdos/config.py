@@ -37,6 +37,7 @@ class LDOSConfig:
     smooth_l1_beta: float = 0.01
     eig_min_valid: float = -100.0
     eig_max_valid: float = 40.0
+    element_embed_dim: int = 0
 
     @property
     def delta_e(self) -> float:
@@ -82,6 +83,7 @@ class DataConfig:
     num_folds: int = 1
     fold_index: int = 0
     stratify_by_phase: bool = True
+    balance_by_phase: bool = False
     data_fraction: float = 1.0
     augmentation: bool = True
     use_local_graphs: bool = False
@@ -133,6 +135,8 @@ class OrbDOSConfig:
                 raise ValueError(f"ldos.num_bins must be >= 2, got {self.ldos.num_bins}")
             if self.ldos.sigma <= 0.0:
                 raise ValueError(f"ldos.sigma must be > 0, got {self.ldos.sigma}")
+            if self.ldos.element_embed_dim < 0:
+                raise ValueError(f"ldos.element_embed_dim must be >= 0, got {self.ldos.element_embed_dim}")
         if self.loss.force_loss_type not in ("mse", "huber"):
             raise ValueError(f"loss.force_loss_type must be 'mse' or 'huber', got {self.loss.force_loss_type!r}")
         if self.loss.huber_delta <= 0.0:

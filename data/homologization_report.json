@@ -1,0 +1,16 @@
+{
+  "universal": {
+    "out_db": "data/universal_ldos.db",
+    "total_frames": 3051,
+    "material_counts": {
+      "cellulose": 2844,
+      "bismuth": 207
+    },
+    "elements": [
+      "Bi",
+      "C",
+      "H",
+      "O"
+    ]
+  }
+}

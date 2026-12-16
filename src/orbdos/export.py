@@ -53,7 +53,8 @@ class OrbDOSFullModel(nn.Module):
         if stress is not None:
             results["stress"] = stress
         if self.ldos_head is not None:
-            results["ldos"] = self.ldos_head(node_features)
+            atomic_nums = getattr(batch, "atomic_numbers", None)
+            results["ldos"] = self.ldos_head(node_features, atomic_numbers=atomic_nums)
         return results
 
 
@@ -100,6 +101,7 @@ def _extract_ldos_kwargs(config: dict[str, Any]) -> tuple[int, LDOSConfig]:
         hidden_dim=int(ldos_dict.get("hidden_dim", 1024)),
         dropout=0.0,
         beta=float(ldos_dict.get("beta", 2.0)),
+        element_embed_dim=int(ldos_dict.get("element_embed_dim", 0)),
     )
     return latent_dim, ldos_cfg
 

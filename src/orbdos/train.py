@@ -196,13 +196,29 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
         train_indices = [all_indices[i] for i in tr_rel]
         val_indices = [all_indices[i] for i in va_rel]
 
-    node_targets = ["forces"]
+    has_physics = (
+        cfg.loss.energy_weight > 0.0 or cfg.loss.forces_weight > 0.0 or cfg.loss.stress_weight > 0.0
+    )
+    node_targets: list[str] = []
+    if cfg.loss.forces_weight > 0.0:
+        node_targets.append("forces")
     if cfg.ldos.enabled:
         node_targets.append("ldos")
-    graph_targets = ["energy"]
+    graph_targets: list[str] = []
+    if cfg.loss.energy_weight > 0.0:
+        graph_targets.append("energy")
     if cfg.loss.stress_weight > 0.0:
         graph_targets.append("stress")
     target_config = {"node": node_targets, "graph": graph_targets}
+
+    sample_weights: list[float] | None = None
+    if cfg.data.balance_by_phase:
+        train_phases = get_phase_labels(cfg.material.data_path, train_indices)
+        phase_counts: dict[str, int] = {}
+        for p in train_phases:
+            phase_counts[p] = phase_counts.get(p, 0) + 1
+        sample_weights = [1.0 / phase_counts[p] for p in train_phases]
+        logger.info("Phase-balanced sampling enabled over train set: %s", phase_counts)
 
     train_loader = build_train_loader(
         dataset_name=cfg.material.name,
@@ -217,6 +233,7 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
         local_cutoff=cfg.data.local_cutoff,
         ref_energies=custom_refs.cpu() if custom_refs is not None else None,
         local_pbc=cfg.data.local_pbc,
+        sample_weights=sample_weights,
     )
     eval_loader = build_eval_loader(
         dataset_name=cfg.material.name,
@@ -247,9 +264,6 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
             logger.info("Epoch %d: Unfreezing GNN backbone (lr=%.2e)", epoch, cfg.training.backbone_lr)
             for param in model.parameters():
                 param.requires_grad = True
-            for group in optimizer.param_groups:
-                if group.get("name") == "backbone":
-                    group["lr"] = cfg.training.backbone_lr
 
         train_metrics = train_one_epoch(
             model=model,
@@ -274,10 +288,12 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
                 is_conservative_model=is_conservative,
                 plot_path=plot_path,
                 material_name=cfg.material.name,
+                ldos_only=not has_physics,
             )
             score = (
-                cfg.loss.energy_weight * last_eval.get("energy_mae", 0.0)
-                + cfg.loss.forces_weight * last_eval.get("forces_mae", 0.0)
+                (cfg.loss.energy_weight * last_eval.get("energy_mae", 0.0) if cfg.loss.energy_weight > 0.0 else 0.0)
+                + (cfg.loss.forces_weight * last_eval.get("forces_mae", 0.0) if cfg.loss.forces_weight > 0.0 else 0.0)
+                + (cfg.loss.stress_weight * last_eval.get("stress_mae", 0.0) if cfg.loss.stress_weight > 0.0 else 0.0)
                 + (cfg.loss.ldos_weight * last_eval.get("ldos_mae", 0.0) if cfg.ldos.enabled else 0.0)
             )
             logger.info("Epoch %d eval: %s (composite=%.5f)", epoch, last_eval, score)

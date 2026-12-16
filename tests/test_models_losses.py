@@ -21,6 +21,23 @@ def test_ldos_head_forward_and_non_negativity() -> None:
     assert torch.all(y >= 0.0)
 
 
+def test_ldos_head_element_conditioning() -> None:
+    cfg = LDOSConfig(enabled=True, e_min=-30.0, e_max=15.0, num_bins=64, hidden_dim=32, element_embed_dim=16)
+    head = build_heads(latent_dim=32, device="cpu", ldos_cfg=cfg)
+    assert isinstance(head, LDOSHead)
+    assert head.element_embed is not None
+
+    x = torch.zeros(2, 32)
+    z = torch.tensor([1, 83], dtype=torch.long)  # H vs Bi
+    y = head(x, atomic_numbers=z)
+    assert y.shape == (2, 64)
+    assert torch.all(y >= 0.0)
+    assert not torch.allclose(y[0], y[1])
+
+    with pytest.raises(ValueError, match="atomic_numbers"):
+        head(x)
+
+
 def test_build_heads_disabled_returns_none() -> None:
     cfg = LDOSConfig(enabled=False)
     assert build_heads(latent_dim=32, device="cpu", ldos_cfg=cfg) is None
