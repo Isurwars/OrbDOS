@@ -109,7 +109,15 @@ def build_optimizer(
             if p not in head_param_set:
                 p.requires_grad = False
 
+    freeze_orb_heads_initially = (
+        cfg.model.freeze_backbone
+        and cfg.model.unfreeze_epoch is not None
+        and cfg.model.unfreeze_epoch > 0
+    )
     if orb_head_params:
+        if freeze_orb_heads_initially:
+            for p in orb_head_params:
+                p.requires_grad = False
         params.append({"params": orb_head_params, "lr": cfg.training.lr, "weight_decay": 0.0, "name": "orb_heads"})
     if ldos_decay_params:
         params.append(
@@ -386,10 +394,13 @@ def train_one_epoch(
     target_variances: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Execute one training epoch across Energy, Forces, Stress, and optional LDOS."""
+    in_frozen_warmup = cfg.model.freeze_backbone and (
+        cfg.model.unfreeze_epoch is None or epoch < cfg.model.unfreeze_epoch
+    )
     model.train()
     if ldos_head is not None:
         ldos_head.train()
-    if cfg.model.freeze_backbone and hasattr(model, "model"):
+    if in_frozen_warmup and hasattr(model, "model"):
         model.model.eval()
 
     is_conservative = "conservative" in cfg.model.base_model
@@ -412,7 +423,8 @@ def train_one_epoch(
             has_physics = (
                 cfg.loss.energy_weight > 0.0 or cfg.loss.forces_weight > 0.0 or cfg.loss.stress_weight > 0.0
             )
-            if has_physics:
+            active_physics = has_physics and not in_frozen_warmup
+            if active_physics:
                 if is_conservative:
                     with torch.set_grad_enabled(True):
                         batch.positions.requires_grad_(True)
@@ -427,7 +439,7 @@ def train_one_epoch(
                     pred_stress = out.get("stress")
                 node_features = out["node_features"]
             else:
-                if cfg.model.freeze_backbone:
+                if in_frozen_warmup:
                     with torch.no_grad():
                         node_features = model.model(batch)["node_features"].detach()
                 else:
@@ -672,7 +684,13 @@ def evaluate_model(
                     forces_sampler.update(true_f.cpu().numpy(), pred_forces.cpu().numpy())
 
             if pred_stress is not None and "stress" in batch.system_targets:
-                stress_metric.update(batch.system_targets["stress"], pred_stress)
+                true_s = batch.system_targets["stress"].to(device=pred_stress.device, dtype=pred_stress.dtype)
+                if true_s.ndim == 2:
+                    valid_s = torch.isfinite(true_s).all(dim=-1)
+                    if bool(valid_s.any()):
+                        stress_metric.update(true_s[valid_s], pred_stress[valid_s])
+                elif bool(torch.isfinite(true_s).all()):
+                    stress_metric.update(true_s, pred_stress)
 
             if ldos_head is not None and "ldos" in batch.node_targets:
                 atomic_nums = getattr(batch, "atomic_numbers", None)

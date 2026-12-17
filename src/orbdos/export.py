@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import struct
 import sys
 from pathlib import Path
 from typing import Any, ClassVar
@@ -13,8 +15,10 @@ import ase
 import ase.data
 import numpy as np
 import torch
+import torch.nn.functional as F
 from ase.calculators.calculator import Calculator, all_changes
 from ase.io import read
+from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 from orb_models.forcefield import pretrained
 from torch import nn
 
@@ -22,6 +26,13 @@ from orbdos.config import LDOSConfig
 from orbdos.models import LDOSHead, build_heads
 
 logger = logging.getLogger(__name__)
+
+CORRORB3_MAGIC = b"CORRORB3"
+CORRORB3_VERSION = 2
+CORRORB3_V2_HEADER = struct.Struct("<8s10I4f2I")  # 72 bytes (first 64 bytes identical to v1)
+FLAG_HAS_DIRECT_FORCES = 1 << 0
+FLAG_HAS_DIRECT_STRESS = 1 << 1
+FLAG_FERMI_REFERENCED = 1 << 2
 
 
 class OrbDOSFullModel(nn.Module):
@@ -133,6 +144,7 @@ class ASEOrbDOSCalculator(Calculator):
         base_model_name = checkpoint.get(
             "base_model", config.get("model", {}).get("base_model", "orb_v3_direct_inf_omat")
         )
+        self.is_conservative = "conservative" in base_model_name
 
         model_factory = getattr(pretrained, base_model_name.replace("-", "_"))
         self.model, self.atoms_adapter = model_factory(device=device, precision=precision, compile=False)
@@ -163,8 +175,13 @@ class ASEOrbDOSCalculator(Calculator):
 
         target_atoms = self.atoms if atoms is None else atoms
         batch = self.atoms_adapter.from_ase_atoms(target_atoms).to(self.device)
-        with torch.no_grad():
-            out = self.full_model(batch)
+        if self.is_conservative:
+            with torch.set_grad_enabled(True):
+                batch.positions.requires_grad_(True)
+                out = self.full_model(batch)
+        else:
+            with torch.no_grad():
+                out = self.full_model(batch)
 
         energy = float(out["energy"].item())
         self.results = {
@@ -225,6 +242,254 @@ def load_model_from_checkpoint(
     return model, ldos_head, atoms_adapter, checkpoint
 
 
+class TracedOrbDOSModule(nn.Module):
+    """Pure-tensor TorchScript wrapper for C++ LibTorch inference (with autograd force support).
+
+    Inputs:
+        positions: ``[N, 3]`` float32 atomic Cartesian coordinates (Å).
+        atomic_numbers: ``[N]`` int64 atomic numbers ``Z``.
+        senders: ``[E]`` int64 source node indices.
+        receivers: ``[E]`` int64 destination node indices.
+        unit_shifts: ``[E, 3]`` float32 integer periodic image shifts.
+        cell: ``[3, 3]`` float32 lattice matrix (row vectors, Å).
+        n_node: ``[1]`` int64 node count tensor.
+        n_edge: ``[1]`` int64 edge count tensor.
+
+    Returns:
+        Tuple ``(energy, node_features, ldos)`` where ``energy`` is ``[1]`` (eV),
+        ``node_features`` is ``[N, D]``, and ``ldos`` is ``[N, M]`` (states/eV, or
+        empty ``[N, 0]`` if ``ldos_head`` is ``None``).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        ldos_head: LDOSHead | None,
+        radius: float = 6.0,
+        max_num_neighbors: int = 20,
+    ) -> None:
+        super().__init__()
+        self.model = model
+        self.ldos_head = ldos_head
+        self.radius = float(radius)
+        self.max_num_neighbors = int(max_num_neighbors)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        atomic_numbers: torch.Tensor,
+        senders: torch.Tensor,
+        receivers: torch.Tensor,
+        unit_shifts: torch.Tensor,
+        cell: torch.Tensor,
+        n_node: torch.Tensor,
+        n_edge: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        shifts_cart = torch.matmul(unit_shifts, cell)
+        vectors = positions[receivers] - positions[senders] + shifts_cart
+        z_long = atomic_numbers.long()
+        z_onehot = F.one_hot(z_long, num_classes=118).to(positions.dtype)
+        pbc = torch.tensor([[True, True, True]], device=positions.device)
+        max_nbr = torch.tensor([self.max_num_neighbors], device=positions.device)
+        ag = AtomGraphs(
+            senders=senders.long(),
+            receivers=receivers.long(),
+            n_node=n_node.long(),
+            n_edge=n_edge.long(),
+            node_features={
+                "positions": positions,
+                "atomic_numbers": z_long,
+                "atomic_numbers_embedding": z_onehot,
+                "atom_identity": z_long,
+            },
+            edge_features={"vectors": vectors, "unit_shifts": unit_shifts},
+            system_features={"cell": cell.unsqueeze(0), "pbc": pbc},
+            node_targets={},
+            edge_targets={},
+            system_targets={},
+            system_id=None,
+            fix_atoms=None,
+            tags=None,
+            radius=self.radius,
+            max_num_neighbors=max_nbr,
+        )
+        out = self.model.model(ag)  # type: ignore[operator]
+        node_features = out["node_features"]
+        e_raw = self.model.heads["energy"](node_features, ag)  # type: ignore[index]
+        e_abs = self.model.heads["energy"].absolute_energy(e_raw, ag, fp64=False)  # type: ignore[index]
+        if self.ldos_head is not None:
+            ldos = self.ldos_head(node_features, z_long)
+        else:
+            ldos = positions.new_empty((positions.size(0), 0))
+        return e_abs, node_features, ldos
+
+
+def _append_f32(buf: bytearray, tensor: torch.Tensor | np.ndarray, expected_shape: tuple[int, ...]) -> None:
+    if isinstance(tensor, torch.Tensor):
+        arr = tensor.detach().cpu().to(torch.float32).contiguous().numpy()
+    else:
+        arr = np.ascontiguousarray(tensor, dtype=np.float32)
+    if arr.shape != expected_shape:
+        raise ValueError(f"CORRORB3 shape mismatch: expected {expected_shape}, got {arr.shape}")
+    buf.extend(arr.tobytes())
+
+
+def _append_mlp_3layer_rmsnorm(
+    buf: bytearray,
+    sd: dict[str, Any],
+    prefix: str,
+    in_dim: int,
+    hidden_dim: int,
+    out_dim: int,
+) -> None:
+    _append_f32(buf, sd[f"{prefix}.mlp.NN-0.weight"], (hidden_dim, in_dim))
+    _append_f32(buf, sd[f"{prefix}.mlp.NN-0.bias"], (hidden_dim,))
+    _append_f32(buf, sd[f"{prefix}.mlp.NN-1.weight"], (hidden_dim, hidden_dim))
+    _append_f32(buf, sd[f"{prefix}.mlp.NN-1.bias"], (hidden_dim,))
+    _append_f32(buf, sd[f"{prefix}.mlp.NN-2.weight"], (out_dim, hidden_dim))
+    _append_f32(buf, sd[f"{prefix}.mlp.NN-2.bias"], (out_dim,))
+    _append_f32(buf, sd[f"{prefix}.layer_norm.weight"], (out_dim,))
+
+
+def pack_corrorb3_v2(
+    sd: dict[str, Any],
+    ldos_sd: dict[str, Any],
+    ldos_cfg: LDOSConfig,
+    max_neighbors: int = 20,
+    r_max: float = 6.0,
+    fermi_referenced: bool = True,
+) -> bytes:
+    """Pack ORB-v3 + LDOSHead weights into Correlation's ``CORRORB3`` v2 flat binary format.
+
+    Header (72 bytes, ``<8s10I4f2I`` — first 64 bytes identical to ``CORRORB3`` v1):
+      - ``magic`` (8B ``"CORRORB3"``), ``version`` (uint32 = 2)
+      - ``latent_dim``, ``mlp_hidden_dim``, ``head_hidden_dim``, ``ldos_hidden_dim``
+      - ``num_stacks``, ``num_rbf``, ``l_max``, ``ldos_bins``, ``max_neighbors``
+      - ``r_max``, ``ldos_emin``, ``ldos_emax``, ``ldos_sigma``
+      - ``element_embed_dim`` (uint32, e.g. 64 or 0), ``flags`` (uint32 bitmask)
+    """
+    latent_dim = int(sd["model.atom_emb.embeddings.weight"].shape[1])
+    mlp_hidden_dim = int(sd["model._encoder._node_fn.mlp.NN-0.weight"].shape[0])
+    head_hidden_dim = int(sd["heads.energy.mlp.NN-0.weight"].shape[0])
+    ldos_hidden_dim = int(ldos_sd["mlp.0.weight"].shape[0])
+    ldos_bins = int(ldos_sd["mlp.7.weight"].shape[0])
+    element_embed_dim = int(ldos_sd["element_embed.weight"].shape[1]) if "element_embed.weight" in ldos_sd else 0
+
+    edge_in_dim = int(sd["model._encoder._edge_fn.mlp.NN-0.weight"].shape[1])
+    l_max = 3
+    num_rbf = edge_in_dim // ((l_max + 1) ** 2)
+    num_stacks = sum(1 for k in sd if k.startswith("model.gnn_stacks.") and k.endswith("._receive_attn.bias"))
+
+    has_direct_forces = "heads.forces.mlp.NN-0.weight" in sd
+    has_direct_stress = "heads.stress.mlp.NN-0.weight" in sd
+    flags = (
+        (FLAG_HAS_DIRECT_FORCES if has_direct_forces else 0)
+        | (FLAG_HAS_DIRECT_STRESS if has_direct_stress else 0)
+        | (FLAG_FERMI_REFERENCED if fermi_referenced else 0)
+    )
+
+    buf = bytearray()
+    buf.extend(
+        CORRORB3_V2_HEADER.pack(
+            CORRORB3_MAGIC,
+            CORRORB3_VERSION,
+            latent_dim,
+            mlp_hidden_dim,
+            head_hidden_dim,
+            ldos_hidden_dim,
+            num_stacks,
+            num_rbf,
+            l_max,
+            ldos_bins,
+            max_neighbors,
+            float(r_max),
+            float(ldos_cfg.e_min),
+            float(ldos_cfg.e_max),
+            float(ldos_cfg.sigma),
+            element_embed_dim,
+            flags,
+        )
+    )
+
+    # 1. Atom embeddings [119, latent_dim]
+    _append_f32(buf, sd["model.atom_emb.embeddings.weight"], (119, latent_dim))
+
+    # 2. Encoder node_fn & edge_fn
+    _append_mlp_3layer_rmsnorm(buf, sd, "model._encoder._node_fn", latent_dim, mlp_hidden_dim, latent_dim)
+    _append_mlp_3layer_rmsnorm(buf, sd, "model._encoder._edge_fn", edge_in_dim, mlp_hidden_dim, latent_dim)
+
+    # 3. Message-passing stacks
+    for idx in range(num_stacks):
+        p = f"model.gnn_stacks.{idx}"
+        _append_mlp_3layer_rmsnorm(buf, sd, f"{p}._edge_mlp", latent_dim * 3, mlp_hidden_dim, latent_dim)
+        _append_mlp_3layer_rmsnorm(buf, sd, f"{p}._node_mlp", latent_dim * 3, mlp_hidden_dim, latent_dim)
+        _append_f32(buf, sd[f"{p}._receive_attn.weight"], (1, latent_dim))
+        _append_f32(buf, sd[f"{p}._receive_attn.bias"], (1,))
+        _append_f32(buf, sd[f"{p}._send_attn.weight"], (1, latent_dim))
+        _append_f32(buf, sd[f"{p}._send_attn.bias"], (1,))
+
+    # 4. Physical readout heads (Energy + direct Forces/Stress or zero-padded slots)
+    e_mean = float(sd["heads.energy.normalizer.bn.running_mean"].reshape(-1)[0].item())
+    e_std = float(torch.sqrt(sd["heads.energy.normalizer.bn.running_var"].reshape(-1)[0]).item())
+    _append_f32(buf, np.array([e_mean, e_std], dtype=np.float32), (2,))
+    _append_f32(buf, sd["heads.energy.mlp.NN-0.weight"], (head_hidden_dim, latent_dim))
+    _append_f32(buf, sd["heads.energy.mlp.NN-0.bias"], (head_hidden_dim,))
+    _append_f32(buf, sd["heads.energy.mlp.NN-1.weight"], (1, head_hidden_dim))
+    _append_f32(buf, sd["heads.energy.mlp.NN-1.bias"], (1,))
+    _append_f32(buf, sd["heads.energy.reference.linear.weight"].reshape(118), (118,))
+
+    if has_direct_forces:
+        f_mean = float(sd["heads.forces.normalizer.bn.running_mean"].reshape(-1)[0].item())
+        f_std = float(torch.sqrt(sd["heads.forces.normalizer.bn.running_var"].reshape(-1)[0]).item())
+        _append_f32(buf, np.array([f_mean, f_std], dtype=np.float32), (2,))
+        _append_f32(buf, sd["heads.forces.mlp.NN-0.weight"], (head_hidden_dim, latent_dim))
+        _append_f32(buf, sd["heads.forces.mlp.NN-0.bias"], (head_hidden_dim,))
+        _append_f32(buf, sd["heads.forces.mlp.NN-1.weight"], (3, head_hidden_dim))
+        _append_f32(buf, sd["heads.forces.mlp.NN-1.bias"], (3,))
+    else:
+        _append_f32(buf, np.array([0.0, 1.0], dtype=np.float32), (2,))
+        _append_f32(buf, np.zeros((head_hidden_dim, latent_dim), dtype=np.float32), (head_hidden_dim, latent_dim))
+        _append_f32(buf, np.zeros((head_hidden_dim,), dtype=np.float32), (head_hidden_dim,))
+        _append_f32(buf, np.zeros((3, head_hidden_dim), dtype=np.float32), (3, head_hidden_dim))
+        _append_f32(buf, np.zeros((3,), dtype=np.float32), (3,))
+
+    if has_direct_stress:
+        s_dm = float(sd["heads.stress.diag_normalizer.bn.running_mean"].reshape(-1)[0].item())
+        s_ds = float(torch.sqrt(sd["heads.stress.diag_normalizer.bn.running_var"].reshape(-1)[0]).item())
+        s_om = float(sd["heads.stress.offdiag_normalizer.bn.running_mean"].reshape(-1)[0].item())
+        s_os = float(torch.sqrt(sd["heads.stress.offdiag_normalizer.bn.running_var"].reshape(-1)[0]).item())
+        _append_f32(buf, np.array([s_dm, s_ds, s_om, s_os], dtype=np.float32), (4,))
+        _append_f32(buf, sd["heads.stress.mlp.NN-0.weight"], (head_hidden_dim, latent_dim))
+        _append_f32(buf, sd["heads.stress.mlp.NN-0.bias"], (head_hidden_dim,))
+        _append_f32(buf, sd["heads.stress.mlp.NN-1.weight"], (6, head_hidden_dim))
+        _append_f32(buf, sd["heads.stress.mlp.NN-1.bias"], (6,))
+    else:
+        _append_f32(buf, np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32), (4,))
+        _append_f32(buf, np.zeros((head_hidden_dim, latent_dim), dtype=np.float32), (head_hidden_dim, latent_dim))
+        _append_f32(buf, np.zeros((head_hidden_dim,), dtype=np.float32), (head_hidden_dim,))
+        _append_f32(buf, np.zeros((6, head_hidden_dim), dtype=np.float32), (6, head_hidden_dim))
+        _append_f32(buf, np.zeros((6,), dtype=np.float32), (6,))
+
+    # 5. LDOS head (optional element_embed [119, element_embed_dim] before mlp.0)
+    _append_f32(buf, ldos_sd["node_norm.weight"], (latent_dim,))
+    _append_f32(buf, ldos_sd["node_norm.bias"], (latent_dim,))
+    if element_embed_dim > 0:
+        _append_f32(buf, ldos_sd["element_embed.weight"], (119, element_embed_dim))
+    _append_f32(buf, ldos_sd["mlp.0.weight"], (ldos_hidden_dim, latent_dim + element_embed_dim))
+    _append_f32(buf, ldos_sd["mlp.0.bias"], (ldos_hidden_dim,))
+    for blk_idx in (3, 4, 5):
+        _append_f32(buf, ldos_sd[f"mlp.{blk_idx}.block.0.weight"], (ldos_hidden_dim,))
+        _append_f32(buf, ldos_sd[f"mlp.{blk_idx}.block.0.bias"], (ldos_hidden_dim,))
+        _append_f32(buf, ldos_sd[f"mlp.{blk_idx}.block.1.weight"], (ldos_hidden_dim, ldos_hidden_dim))
+        _append_f32(buf, ldos_sd[f"mlp.{blk_idx}.block.1.bias"], (ldos_hidden_dim,))
+    _append_f32(buf, ldos_sd["mlp.6.weight"], (ldos_hidden_dim,))
+    _append_f32(buf, ldos_sd["mlp.6.bias"], (ldos_hidden_dim,))
+    _append_f32(buf, ldos_sd["mlp.7.weight"], (ldos_bins, ldos_hidden_dim))
+    _append_f32(buf, ldos_sd["mlp.7.bias"], (ldos_bins,))
+
+    return bytes(buf)
+
+
 def export_mlip(
     ckpt_path: str,
     material_name: str | None = None,
@@ -234,11 +499,11 @@ def export_mlip(
     precision: str = "float32-high",
     sample_structure_path: str | None = None,
 ) -> dict[str, str]:
-    """Export standalone LAMMPS and Full-Head C++ LibTorch artifacts for any material."""
+    """Export standalone LAMMPS, Full-Head, TorchScript, and CORRORB3 v2 artifacts."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    model, ldos_head, _adapter, checkpoint = load_model_from_checkpoint(
+    model, ldos_head, adapter, checkpoint = load_model_from_checkpoint(
         ckpt_path, device=device, precision=precision
     )
     config = checkpoint.get("config", {})
@@ -246,6 +511,9 @@ def export_mlip(
     base_model_name = checkpoint.get(
         "base_model", config.get("model", {}).get("base_model", "orb_v3_direct_inf_omat")
     )
+    _, ldos_cfg = _extract_ldos_kwargs(config)
+    max_neighbors = int(getattr(adapter, "max_num_neighbors", 20))
+    radius = float(getattr(adapter, "radius", 6.0))
 
     exported: dict[str, str] = {}
     if export_format in ("lammps", "all"):
@@ -279,6 +547,98 @@ def export_mlip(
         exported["full_cpp_model"] = str(full_path)
         logger.info("Exported Full-Head model: %s", full_path)
 
+    if export_format in ("torchscript", "all"):
+        ts_path = out_dir / f"{mat}_correlation.ts.pt"
+        dummy = ase.Atoms("Bi2", positions=[[0.0, 0.0, 0.0], [3.1, 0.0, 0.0]], cell=[15.0, 15.0, 15.0], pbc=True)
+        g_dummy = adapter.from_ase_atoms(dummy).to(device)
+        wrapper = TracedOrbDOSModule(model, ldos_head, radius=radius, max_num_neighbors=max_neighbors).eval()
+        ts_inputs = (
+            g_dummy.positions,
+            g_dummy.atomic_numbers,
+            g_dummy.senders,
+            g_dummy.receivers,
+            g_dummy.edge_features["unit_shifts"],
+            g_dummy.cell.squeeze(0),
+            g_dummy.n_node,
+            g_dummy.n_edge,
+        )
+        traced = torch.jit.trace(wrapper, ts_inputs, check_trace=False)
+        traced.save(str(ts_path))
+        exported["torchscript_model"] = str(ts_path)
+        logger.info("Exported LibTorch TorchScript module: %s", ts_path)
+
+    if export_format in ("corrorb3", "all") and ldos_head is not None:
+        bin_path = out_dir / f"{mat}_ldos.bin"
+        payload = pack_corrorb3_v2(
+            sd=model.state_dict(),
+            ldos_sd=ldos_head.state_dict(),
+            ldos_cfg=ldos_cfg,
+            max_neighbors=max_neighbors,
+            r_max=radius,
+            fermi_referenced=True,
+        )
+        bin_path.write_bytes(payload)
+        exported["corrorb3_v2_bin"] = str(bin_path)
+        logger.info("Exported CORRORB3 v2 binary: %s (%d bytes)", bin_path, len(payload))
+
+    # Write machine-readable metadata manifest for Correlation / downstream loaders
+    ref_energies: dict[str, float] = {}
+    if "energy" in getattr(model, "heads", {}) and hasattr(model.heads["energy"], "reference"):
+        ref_w = model.heads["energy"].reference.linear.weight.detach().cpu()
+        for z in torch.nonzero(ref_w.abs() > 1e-8, as_tuple=False).flatten().tolist():
+            if z < len(ase.data.chemical_symbols):
+                ref_energies[ase.data.chemical_symbols[z]] = float(ref_w[z].item())
+
+    meta_path = out_dir / f"{mat}_metadata.json"
+    meta = {
+        "material": mat,
+        "base_model": base_model_name,
+        "is_conservative": "conservative" in base_model_name,
+        "epoch": checkpoint.get("epoch", -1),
+        "elements": config.get("material", {}).get("elements", sorted(ref_energies.keys())),
+        "cutoff_angstrom": radius,
+        "max_num_neighbors": max_neighbors,
+        "reference_energies_ev": ref_energies,
+        "ldos": {
+            "enabled": ldos_head is not None,
+            "fermi_referenced": True,
+            "e_min_ev": ldos_cfg.e_min,
+            "e_max_ev": ldos_cfg.e_max,
+            "num_bins": ldos_cfg.num_bins,
+            "sigma_ev": ldos_cfg.sigma,
+            "element_embed_dim": ldos_cfg.element_embed_dim,
+        },
+        "corrorb3_v2": {
+            "magic": "CORRORB3",
+            "version": CORRORB3_VERSION,
+            "header_bytes": CORRORB3_V2_HEADER.size,
+            "header_struct": "<8s10I4f2I",
+            "flags": {
+                "has_direct_forces": "heads.forces.mlp.NN-0.weight" in model.state_dict(),
+                "has_direct_stress": "heads.stress.mlp.NN-0.weight" in model.state_dict(),
+                "fermi_referenced": True,
+            },
+        },
+        "torchscript_signature": {
+            "inputs": [
+                "positions[N,3]:f32",
+                "atomic_numbers[N]:i64",
+                "senders[E]:i64",
+                "receivers[E]:i64",
+                "unit_shifts[E,3]:f32",
+                "cell[3,3]:f32",
+                "n_node[1]:i64",
+                "n_edge[1]:i64",
+            ],
+            "outputs": ["energy[1]:f32", "node_features[N,256]:f32", f"ldos[N,{ldos_cfg.num_bins}]:f32"],
+            "conservative_forces": "F = -d(energy)/d(positions) via LibTorch autograd",
+        },
+        "artifacts": exported,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    exported["metadata_json"] = str(meta_path)
+    logger.info("Exported metadata manifest: %s", meta_path)
+
     if sample_structure_path and os.path.isfile(sample_structure_path):
         atoms = read(sample_structure_path, index=0)
         weights = exported.get("full_cpp_model", exported.get("lammps_weights", ""))
@@ -299,11 +659,11 @@ def export_mlip(
 def main() -> None:
     """CLI entrypoint for ``orbdos-export``."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout)
-    parser = argparse.ArgumentParser(description="Export OrbDOS checkpoint to LAMMPS & Full-Head artifacts.")
+    parser = argparse.ArgumentParser(description="Export OrbDOS checkpoint to LAMMPS, TorchScript & CORRORB3 artifacts.")
     parser.add_argument("--ckpt", required=True, help="Path to training checkpoint (.ckpt)")
     parser.add_argument("--material", default=None, help="Material prefix for exported files")
     parser.add_argument("--out-dir", default="exported_models", help="Output directory")
-    parser.add_argument("--format", choices=["lammps", "full-cpp", "all"], default="all")
+    parser.add_argument("--format", choices=["lammps", "full-cpp", "torchscript", "corrorb3", "all"], default="all")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--precision", default="float32-high")
     parser.add_argument("--sample", default=None, help="Optional structure file to verify exported weights")

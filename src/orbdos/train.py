@@ -261,9 +261,21 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
 
     for epoch in range(start_epoch, cfg.training.max_epochs):
         if cfg.model.unfreeze_epoch is not None and epoch == cfg.model.unfreeze_epoch:
-            logger.info("Epoch %d: Unfreezing GNN backbone (lr=%.2e)", epoch, cfg.training.backbone_lr)
+            logger.info(
+                "Epoch %d: Unfreezing GNN backbone and E/F/S heads (backbone_lr=%.2e, heads_lr=%.2e)",
+                epoch,
+                cfg.training.backbone_lr,
+                cfg.training.lr,
+            )
             for param in model.parameters():
                 param.requires_grad = True
+            if hasattr(model, "heads") and "energy" in model.heads and not cfg.model.trainable_reference_energies:
+                model.heads["energy"].reference.linear.weight.requires_grad = False
+            early_stopping = EarlyStopping(
+                patience=cfg.training.early_stopping_patience,
+                min_delta=cfg.training.early_stopping_min_delta,
+                mode="min",
+            )
 
         train_metrics = train_one_epoch(
             model=model,
@@ -277,8 +289,12 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
         )
         logger.info("Epoch %d train loss/total=%.5f", epoch, train_metrics.get("loss/total", float("nan")))
 
+        in_frozen_warmup = cfg.model.freeze_backbone and (
+            cfg.model.unfreeze_epoch is not None and epoch < cfg.model.unfreeze_epoch
+        )
         if (epoch + 1) % max(1, cfg.training.eval_every) == 0 or epoch == cfg.training.max_epochs - 1:
             plot_path = os.path.join(cfg.training.checkpoint_path, f"parity_epoch{epoch}.png")
+            eval_ldos_only = (not has_physics) or in_frozen_warmup
             last_eval = evaluate_model(
                 model=model,
                 ldos_head=ldos_head,
@@ -288,14 +304,17 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
                 is_conservative_model=is_conservative,
                 plot_path=plot_path,
                 material_name=cfg.material.name,
-                ldos_only=not has_physics,
+                ldos_only=eval_ldos_only,
             )
-            score = (
-                (cfg.loss.energy_weight * last_eval.get("energy_mae", 0.0) if cfg.loss.energy_weight > 0.0 else 0.0)
-                + (cfg.loss.forces_weight * last_eval.get("forces_mae", 0.0) if cfg.loss.forces_weight > 0.0 else 0.0)
-                + (cfg.loss.stress_weight * last_eval.get("stress_mae", 0.0) if cfg.loss.stress_weight > 0.0 else 0.0)
-                + (cfg.loss.ldos_weight * last_eval.get("ldos_mae", 0.0) if cfg.ldos.enabled else 0.0)
-            )
+            if eval_ldos_only:
+                score = cfg.loss.ldos_weight * last_eval.get("ldos_mae", 0.0) if cfg.ldos.enabled else 0.0
+            else:
+                score = (
+                    (cfg.loss.energy_weight * last_eval.get("energy_mae", 0.0) if cfg.loss.energy_weight > 0.0 else 0.0)
+                    + (cfg.loss.forces_weight * last_eval.get("forces_mae", 0.0) if cfg.loss.forces_weight > 0.0 else 0.0)
+                    + (cfg.loss.stress_weight * last_eval.get("stress_mae", 0.0) if cfg.loss.stress_weight > 0.0 else 0.0)
+                    + (cfg.loss.ldos_weight * last_eval.get("ldos_mae", 0.0) if cfg.ldos.enabled else 0.0)
+                )
             logger.info("Epoch %d eval: %s (composite=%.5f)", epoch, last_eval, score)
 
             if early_stopping.step(score, epoch):

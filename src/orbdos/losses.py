@@ -102,9 +102,21 @@ def compute_stress_loss(
     true_stress: torch.Tensor,
     target_variance: float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute MSE loss and diagnostics for stress tensors."""
+    """Compute MSE loss and diagnostics for stress tensors, masking non-finite rows."""
     true_stress = true_stress.to(device=pred_stress.device, dtype=pred_stress.dtype)
-    raw_mse = F.mse_loss(pred_stress, true_stress)
+    if true_stress.ndim == 2:
+        valid_mask = torch.isfinite(true_stress).all(dim=-1)
+        if not bool(valid_mask.any()):
+            return torch.tensor(0.0, device=pred_stress.device, dtype=pred_stress.dtype), {}
+        pred_valid = pred_stress[valid_mask]
+        true_valid = true_stress[valid_mask]
+    else:
+        if not bool(torch.isfinite(true_stress).all()):
+            return torch.tensor(0.0, device=pred_stress.device, dtype=pred_stress.dtype), {}
+        pred_valid = pred_stress
+        true_valid = true_stress
+
+    raw_mse = F.mse_loss(pred_valid, true_valid)
     loss = (
         raw_mse / float(target_variance)
         if (target_variance is not None and float(target_variance) > 1e-8)
@@ -112,10 +124,10 @@ def compute_stress_loss(
     )
 
     with torch.no_grad():
-        errors = pred_stress.detach() - true_stress
+        errors = pred_valid.detach() - true_valid
         mae = float(errors.abs().mean().item())
         rmse = float(errors.pow(2).mean().sqrt().item())
-        r2 = compute_r2(pred_stress, true_stress)
+        r2 = compute_r2(pred_valid, true_valid)
 
     return loss, {
         "stress_mae": mae,

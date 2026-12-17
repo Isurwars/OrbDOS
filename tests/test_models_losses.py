@@ -80,3 +80,59 @@ def test_ldos_energy_stress_losses_backward() -> None:
     s_loss, _ = compute_stress_loss(torch.zeros(2, 6), torch.ones(2, 6))
     assert e_loss.item() > 0.0
     assert s_loss.item() == pytest.approx(1.0)
+
+    # NaN-masked stress: all-NaN returns 0 loss without NaN; partial-NaN averages only finite rows
+    nan_stress = torch.full((2, 6), float("nan"))
+    s_zero, s_diag_empty = compute_stress_loss(torch.zeros(2, 6), nan_stress)
+    assert s_zero.item() == 0.0 and s_diag_empty == {}
+    mixed_stress = torch.stack([torch.full((6,), float("nan")), torch.full((6,), 2.0)])
+    s_mix, s_diag_mix = compute_stress_loss(torch.zeros(2, 6), mixed_stress)
+    assert s_mix.item() == pytest.approx(4.0)
+    assert s_diag_mix["stress_mae"] == pytest.approx(2.0)
+
+
+def test_pack_corrorb3_v2_header_and_layout() -> None:
+    from orbdos.export import CORRORB3_V2_HEADER, FLAG_FERMI_REFERENCED, pack_corrorb3_v2
+
+    d, h, hh, lh, stacks, rbf, lmax, bins, e_dim = 16, 32, 16, 32, 2, 8, 3, 64, 8
+    edge_in = rbf * ((lmax + 1) ** 2)
+    sd: dict[str, torch.Tensor] = {"model.atom_emb.embeddings.weight": torch.zeros(119, d)}
+
+    def add_mlp(prefix: str, in_d: int) -> None:
+        sd[f"{prefix}.mlp.NN-0.weight"] = torch.zeros(h, in_d)
+        sd[f"{prefix}.mlp.NN-0.bias"] = torch.zeros(h)
+        sd[f"{prefix}.mlp.NN-1.weight"] = torch.zeros(h, h)
+        sd[f"{prefix}.mlp.NN-1.bias"] = torch.zeros(h)
+        sd[f"{prefix}.mlp.NN-2.weight"] = torch.zeros(d, h)
+        sd[f"{prefix}.mlp.NN-2.bias"] = torch.zeros(d)
+        sd[f"{prefix}.layer_norm.weight"] = torch.ones(d)
+
+    add_mlp("model._encoder._node_fn", d)
+    add_mlp("model._encoder._edge_fn", edge_in)
+    for i in range(stacks):
+        add_mlp(f"model.gnn_stacks.{i}._edge_mlp", d * 3)
+        add_mlp(f"model.gnn_stacks.{i}._node_mlp", d * 3)
+        sd[f"model.gnn_stacks.{i}._receive_attn.weight"] = torch.zeros(1, d)
+        sd[f"model.gnn_stacks.{i}._receive_attn.bias"] = torch.zeros(1)
+        sd[f"model.gnn_stacks.{i}._send_attn.weight"] = torch.zeros(1, d)
+        sd[f"model.gnn_stacks.{i}._send_attn.bias"] = torch.zeros(1)
+
+    sd["heads.energy.normalizer.bn.running_mean"] = torch.zeros(1)
+    sd["heads.energy.normalizer.bn.running_var"] = torch.ones(1)
+    sd["heads.energy.mlp.NN-0.weight"] = torch.zeros(hh, d)
+    sd["heads.energy.mlp.NN-0.bias"] = torch.zeros(hh)
+    sd["heads.energy.mlp.NN-1.weight"] = torch.zeros(1, hh)
+    sd["heads.energy.mlp.NN-1.bias"] = torch.zeros(1)
+    sd["heads.energy.reference.linear.weight"] = torch.zeros(118)
+
+    cfg = LDOSConfig(e_min=-30.0, e_max=15.0, num_bins=bins, sigma=0.15, hidden_dim=lh, element_embed_dim=e_dim)
+    head = LDOSHead(latent_dim=d, num_bins=bins, hidden_dim=lh, element_embed_dim=e_dim)
+    blob = pack_corrorb3_v2(sd, head.state_dict(), cfg, max_neighbors=20, r_max=6.0, fermi_referenced=True)
+
+    hdr = CORRORB3_V2_HEADER.unpack(blob[: CORRORB3_V2_HEADER.size])
+    assert hdr[0] == b"CORRORB3"
+    assert hdr[1] == 2
+    assert hdr[2] == d and hdr[9] == bins and hdr[10] == 20
+    assert hdr[15] == e_dim
+    assert hdr[16] == FLAG_FERMI_REFERENCED
+    assert (len(blob) - CORRORB3_V2_HEADER.size) % 4 == 0

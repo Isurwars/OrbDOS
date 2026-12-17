@@ -118,8 +118,15 @@ def extract_ldos(row: Any, dataset: str | None = None) -> torch.Tensor:
     return torch.tensor(grid_ldos, dtype=torch.float32)
 
 
+def extract_optional_stress(row: Any, dataset: str | None = None) -> torch.Tensor:
+    """Extract 6-component Voigt stress tensor, or NaNs when absent on a frame."""
+    if hasattr(row, "stress") and row.stress is not None:
+        return torch.as_tensor(row.stress, dtype=torch.float32).reshape(6)
+    return torch.full((6,), float("nan"), dtype=torch.float32)
+
+
 def register_ldos_property(ldos_cfg: LDOSConfig) -> None:
-    """Register or update ``ldos``/``pdos``/``pdos_grid`` in the Orb global property registry."""
+    """Register or update ``ldos``/``pdos``/``pdos_grid`` and NaN-safe ``stress`` in ORB registry."""
     global _ACTIVE_LDOS_CONFIG
     _ACTIVE_LDOS_CONFIG = copy.deepcopy(ldos_cfg)
     for prop_name in ("ldos", "pdos", "pdos_grid"):
@@ -129,6 +136,12 @@ def register_ldos_property(ldos_cfg: LDOSConfig) -> None:
             domain="node",
             row_to_property_fn=extract_ldos,
         )
+    PROPERTIES["stress"] = PropertyDefinition(
+        name="stress",
+        dim=6,
+        domain="real",
+        row_to_property_fn=extract_optional_stress,
+    )
 
 
 # Default registration at import time

@@ -99,7 +99,7 @@ class LDOSHead(nn.Module):
         """
         if node_features.ndim != 2 or node_features.size(-1) != self.latent_dim:
             raise ValueError(
-                f"Expected node_features [N_nodes, {self.latent_dim}], got {tuple(node_features.shape)}"
+                f"Expected node_features [N_nodes, {self.latent_dim}], got shape {node_features.shape}"
             )
         x = self.node_norm(node_features)
         if self.element_embed is not None:
