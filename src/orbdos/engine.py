@@ -24,9 +24,11 @@ from orbdos.losses import (
     compute_energy_loss,
     compute_force_loss,
     compute_ldos_loss,
+    compute_magmom_loss,
+    compute_spin_ldos_loss,
     compute_stress_loss,
 )
-from orbdos.models import LDOSHead
+from orbdos.models import LDOSHead, MagmomHead, SpinConditioningAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,8 @@ def build_optimizer(
     model: ModelMixin,
     ldos_head: LDOSHead | None,
     cfg: OrbDOSConfig,
+    spin_adapter: SpinConditioningAdapter | None = None,
+    magmom_head: MagmomHead | None = None,
 ) -> torch.optim.Optimizer:
     """Build AdamW optimizer with separate reference, backbone, and head parameter groups.
 
@@ -71,6 +75,13 @@ def build_optimizer(
                 ldos_decay_params.append(p)
             else:
                 ldos_no_decay_params.append(p)
+    for extra_mod in (spin_adapter, magmom_head):
+        if extra_mod is not None:
+            for p in extra_mod.parameters():
+                if p.ndim >= 2:
+                    ldos_decay_params.append(p)
+                else:
+                    ldos_no_decay_params.append(p)
 
     has_physics = (
         cfg.loss.energy_weight > 0.0 or cfg.loss.forces_weight > 0.0 or cfg.loss.stress_weight > 0.0
@@ -237,6 +248,8 @@ def save_checkpoint(
     lr_scheduler: Any | None,
     config: dict[str, Any] | None = None,
     filename: str | None = None,
+    spin_adapter: SpinConditioningAdapter | None = None,
+    magmom_head: MagmomHead | None = None,
 ) -> str:
     """Atomically save a training checkpoint to disk."""
     os.makedirs(path, exist_ok=True)
@@ -244,6 +257,8 @@ def save_checkpoint(
         "epoch": epoch,
         "state_dict": model.state_dict(),
         "ldos_head_state": ldos_head.state_dict() if ldos_head is not None else None,
+        "spin_adapter_state": spin_adapter.state_dict() if spin_adapter is not None else None,
+        "magmom_head_state": magmom_head.state_dict() if magmom_head is not None else None,
         "optimizer": optimizer.state_dict(),
         "lr_scheduler": lr_scheduler.state_dict() if lr_scheduler is not None else None,
         "config": config or {},
@@ -264,8 +279,10 @@ def resume_checkpoint(
     lr_scheduler: Any | None,
     device: torch.device | str,
     unfreeze_epoch: int | None = None,
+    spin_adapter: SpinConditioningAdapter | None = None,
+    magmom_head: MagmomHead | None = None,
 ) -> int:
-    """Restore model, optional LDOS head, optimizer, and scheduler from a checkpoint."""
+    """Restore model, optional LDOS/spin heads, optimizer, and scheduler from a checkpoint."""
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
@@ -274,6 +291,10 @@ def resume_checkpoint(
 
     if ldos_head is not None and checkpoint.get("ldos_head_state") is not None:
         ldos_head.load_state_dict(checkpoint["ldos_head_state"])
+    if spin_adapter is not None and checkpoint.get("spin_adapter_state") is not None:
+        spin_adapter.load_state_dict(checkpoint["spin_adapter_state"])
+    if magmom_head is not None and checkpoint.get("magmom_head_state") is not None:
+        magmom_head.load_state_dict(checkpoint["magmom_head_state"])
 
     try:
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -382,6 +403,18 @@ class ReservoirSampler:
         return np.asarray(self.x_samples, dtype=np.float32), np.asarray(self.y_samples, dtype=np.float32)
 
 
+def _segment_sum_by_graph(values: torch.Tensor, n_node: torch.Tensor) -> torch.Tensor:
+    """Sum per-node scalars ``[N_nodes]`` into per-graph totals ``[N_graphs]``."""
+    n_graphs = int(n_node.numel())
+    graph_idx = torch.repeat_interleave(
+        torch.arange(n_graphs, device=values.device, dtype=torch.long),
+        n_node.to(device=values.device, dtype=torch.long),
+    )
+    out = values.new_zeros((n_graphs,))
+    out.index_add_(0, graph_idx, values)
+    return out
+
+
 def train_one_epoch(
     model: ModelMixin,
     ldos_head: LDOSHead | None,
@@ -392,14 +425,20 @@ def train_one_epoch(
     epoch: int = 0,
     num_steps: int | None = None,
     target_variances: dict[str, float] | None = None,
+    spin_adapter: SpinConditioningAdapter | None = None,
+    magmom_head: MagmomHead | None = None,
 ) -> dict[str, float]:
-    """Execute one training epoch across Energy, Forces, Stress, and optional LDOS."""
+    """Execute one training epoch across Energy, Forces, Stress, optional LDOS, and spin heads."""
     in_frozen_warmup = cfg.model.freeze_backbone and (
         cfg.model.unfreeze_epoch is None or epoch < cfg.model.unfreeze_epoch
     )
     model.train()
     if ldos_head is not None:
         ldos_head.train()
+    if spin_adapter is not None:
+        spin_adapter.train()
+    if magmom_head is not None:
+        magmom_head.train()
     if in_frozen_warmup and hasattr(model, "model"):
         model.model.eval()
 
@@ -446,21 +485,69 @@ def train_one_epoch(
                     node_features = model.model(batch)["node_features"]
                 pred_energy = pred_forces = pred_stress = None
 
+            # 0. Optional spin conditioning adapter
+            magmoms_in = batch.node_targets.get("magmoms") if hasattr(batch, "node_targets") else None
+            if spin_adapter is not None:
+                edge_vecs = batch.edge_features.get("vectors") if hasattr(batch, "edge_features") else None
+                edge_dists = torch.linalg.norm(edge_vecs, dim=-1) if edge_vecs is not None else None
+                h_even, h_odd, delta_e_mag = spin_adapter(
+                    node_features,
+                    magmoms=magmoms_in,
+                    senders=getattr(batch, "senders", None),
+                    receivers=getattr(batch, "receivers", None),
+                    edge_distances=edge_dists,
+                )
+            else:
+                h_even = node_features
+                h_odd = None
+                delta_e_mag = None
+
             # 1. Optional Atomic LDOS loss
             if cfg.ldos.enabled and cfg.loss.ldos_weight > 0.0 and ldos_head is not None and "ldos" in batch.node_targets:
                 atomic_nums = getattr(batch, "atomic_numbers", None)
-                pred_ldos = ldos_head(node_features, atomic_numbers=atomic_nums)
-                ldos_loss, ldos_diag = compute_ldos_loss(
-                    pred_ldos,
-                    batch.node_targets["ldos"],
-                    delta_e=cfg.ldos.delta_e,
-                    integral_weight=cfg.ldos.integral_weight,
-                    smooth_l1_beta=cfg.ldos.smooth_l1_beta,
-                    target_variance=vars_dict.get("ldos"),
-                )
+                pred_ldos = ldos_head(h_even, atomic_numbers=atomic_nums, spin_features=h_odd)
+                if cfg.ldos.spin_polarized:
+                    ldos_loss, ldos_diag = compute_spin_ldos_loss(
+                        pred_ldos,
+                        batch.node_targets["ldos"],
+                        e_min=cfg.ldos.e_min,
+                        e_max=cfg.ldos.e_max,
+                        delta_e=cfg.ldos.delta_e,
+                        integral_weight=cfg.ldos.integral_weight,
+                        smooth_l1_beta=cfg.ldos.smooth_l1_beta,
+                        spin_diff_weight=cfg.ldos.spin_diff_weight,
+                        fermi_window_ev=cfg.ldos.fermi_window_ev,
+                        fermi_weight=cfg.ldos.fermi_weight,
+                        mag_sum_rule_weight=cfg.ldos.mag_sum_rule_weight,
+                        true_magmoms=magmoms_in,
+                        target_variance=vars_dict.get("ldos"),
+                    )
+                else:
+                    ldos_loss, ldos_diag = compute_ldos_loss(
+                        pred_ldos,
+                        batch.node_targets["ldos"],
+                        delta_e=cfg.ldos.delta_e,
+                        integral_weight=cfg.ldos.integral_weight,
+                        smooth_l1_beta=cfg.ldos.smooth_l1_beta,
+                        target_variance=vars_dict.get("ldos"),
+                    )
                 step_metrics.update(ldos_diag)
             else:
                 ldos_loss = torch.tensor(0.0, device=device)
+
+            # 1b. Optional site magnetic moment head loss
+            if (
+                magmom_head is not None
+                and h_odd is not None
+                and cfg.loss.magmom_weight > 0.0
+                and magmoms_in is not None
+            ):
+                atomic_nums = getattr(batch, "atomic_numbers", None)
+                pred_magmoms = magmom_head(h_odd, h_even, atomic_numbers=atomic_nums)
+                magmom_loss, magmom_diag = compute_magmom_loss(pred_magmoms, magmoms_in)
+                step_metrics.update(magmom_diag)
+            else:
+                magmom_loss = torch.tensor(0.0, device=device)
 
             # 2. Forces loss
             if cfg.loss.forces_weight > 0.0 and pred_forces is not None and "forces" in batch.node_targets:
@@ -478,6 +565,8 @@ def train_one_epoch(
             # 3. Energy per atom loss
             if cfg.loss.energy_weight > 0.0 and pred_energy is not None and "energy" in batch.system_targets:
                 abs_energy = model.heads["energy"].absolute_energy(pred_energy, batch, fp64=False)
+                if delta_e_mag is not None:
+                    abs_energy = abs_energy + _segment_sum_by_graph(delta_e_mag, batch.n_node)
                 energy_loss, energy_diag = compute_energy_loss(
                     abs_energy / batch.n_node,
                     batch.system_targets["energy"] / batch.n_node,
@@ -507,6 +596,7 @@ def train_one_epoch(
                 + cfg.loss.forces_weight * forces_loss
                 + cfg.loss.stress_weight * stress_loss
                 + (cfg.loss.ldos_weight * ldos_loss if cfg.ldos.enabled else 0.0)
+                + cfg.loss.magmom_weight * magmom_loss
             )
             scaled_loss = total_loss / accum
 
@@ -519,6 +609,8 @@ def train_one_epoch(
                 batch_outputs["loss/stress"] = stress_loss.detach()
             if cfg.ldos.enabled and ldos_head is not None:
                 batch_outputs["loss/ldos"] = ldos_loss.detach()
+            if cfg.loss.magmom_weight > 0.0 and magmom_head is not None:
+                batch_outputs["loss/magmom"] = magmom_loss.detach()
 
         scaled_loss.backward()
         valid_accum_count += 1
@@ -528,6 +620,10 @@ def train_one_epoch(
                 all_params = list(model.parameters())
                 if ldos_head is not None:
                     all_params.extend(list(ldos_head.parameters()))
+                if spin_adapter is not None:
+                    all_params.extend(list(spin_adapter.parameters()))
+                if magmom_head is not None:
+                    all_params.extend(list(magmom_head.parameters()))
                 torch.nn.utils.clip_grad_norm_(all_params, cfg.training.clip_grad)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
@@ -610,16 +706,23 @@ def evaluate_model(
     eval_batch_size: int = 16,
     num_workers: int = 2,
     ldos_only: bool = False,
+    spin_adapter: SpinConditioningAdapter | None = None,
+    magmom_head: MagmomHead | None = None,
 ) -> dict[str, float]:
     """Evaluate model across validation frames and return streaming metrics."""
     model.eval()
     if ldos_head is not None:
         ldos_head.eval()
+    if spin_adapter is not None:
+        spin_adapter.eval()
+    if magmom_head is not None:
+        magmom_head.eval()
 
     energy_metric = StreamingMetric()
     forces_metric = StreamingMetric()
     stress_metric = StreamingMetric()
     ldos_metric = StreamingMetric()
+    magmom_metric = StreamingMetric()
 
     record_plots = plot_path is not None
     energy_sampler = ReservoirSampler(max_samples=10000) if record_plots else None
@@ -669,8 +772,26 @@ def evaluate_model(
                 node_features = out["node_features"]
 
         with torch.no_grad():
+            magmoms_in = batch.node_targets.get("magmoms") if hasattr(batch, "node_targets") else None
+            if spin_adapter is not None:
+                edge_vecs = batch.edge_features.get("vectors") if hasattr(batch, "edge_features") else None
+                edge_dists = torch.linalg.norm(edge_vecs, dim=-1) if edge_vecs is not None else None
+                h_even, h_odd, delta_e_mag = spin_adapter(
+                    node_features,
+                    magmoms=magmoms_in,
+                    senders=getattr(batch, "senders", None),
+                    receivers=getattr(batch, "receivers", None),
+                    edge_distances=edge_dists,
+                )
+            else:
+                h_even = node_features
+                h_odd = None
+                delta_e_mag = None
+
             if pred_energy is not None and "energy" in batch.system_targets:
                 abs_e = model.heads["energy"].absolute_energy(pred_energy, batch, fp64=False)
+                if delta_e_mag is not None:
+                    abs_e = abs_e + _segment_sum_by_graph(delta_e_mag, batch.n_node)
                 pred_e_pa = abs_e / batch.n_node
                 true_e_pa = batch.system_targets["energy"] / batch.n_node
                 energy_metric.update(true_e_pa, pred_e_pa)
@@ -694,11 +815,18 @@ def evaluate_model(
 
             if ldos_head is not None and "ldos" in batch.node_targets:
                 atomic_nums = getattr(batch, "atomic_numbers", None)
-                pred_ldos = ldos_head(node_features, atomic_numbers=atomic_nums)
+                pred_ldos = ldos_head(h_even, atomic_numbers=atomic_nums, spin_features=h_odd)
                 true_ldos = batch.node_targets["ldos"]
+                if pred_ldos.ndim == 3 and true_ldos.ndim == 2:
+                    true_ldos = torch.stack([true_ldos, torch.zeros_like(true_ldos)], dim=1)
                 ldos_metric.update(true_ldos, pred_ldos)
                 if ldos_sampler is not None:
                     ldos_sampler.update(true_ldos.cpu().numpy(), pred_ldos.cpu().numpy())
+
+            if magmom_head is not None and h_odd is not None and magmoms_in is not None:
+                atomic_nums = getattr(batch, "atomic_numbers", None)
+                pred_m = magmom_head(h_odd, h_even, atomic_numbers=atomic_nums)
+                magmom_metric.update(magmoms_in, pred_m)
 
         processed += int(len(batch.n_node))
 
@@ -718,6 +846,10 @@ def evaluate_model(
         metrics["ldos_mae"] = ldos_metric.mae
         metrics["ldos_rmse"] = ldos_metric.rmse
         metrics["ldos_r2"] = ldos_metric.r2
+    if magmom_metric.n > 0:
+        metrics["magmom_mae"] = magmom_metric.mae
+        metrics["magmom_rmse"] = magmom_metric.rmse
+        metrics["magmom_r2"] = magmom_metric.r2
 
     if plot_path is not None:
         _save_parity_plots(plot_path, material_name, energy_sampler, forces_sampler, ldos_sampler, metrics)

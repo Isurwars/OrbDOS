@@ -23,7 +23,7 @@ from orb_models.forcefield import pretrained
 from torch import nn
 
 from orbdos.config import LDOSConfig
-from orbdos.models import LDOSHead, build_heads
+from orbdos.models import LDOSHead, MagmomHead, SpinConditioningAdapter, build_heads, build_spin_modules
 
 logger = logging.getLogger(__name__)
 
@@ -33,18 +33,32 @@ CORRORB3_V2_HEADER = struct.Struct("<8s10I4f2I")  # 72 bytes (first 64 bytes ide
 FLAG_HAS_DIRECT_FORCES = 1 << 0
 FLAG_HAS_DIRECT_STRESS = 1 << 1
 FLAG_FERMI_REFERENCED = 1 << 2
+FLAG_SPIN_POLARIZED = 1 << 3
+FLAG_MAGMOM_HEAD = 1 << 4
 
 
 class OrbDOSFullModel(nn.Module):
-    """Unified PyTorch module bundling ORB backbone, physical heads, and optional LDOSHead."""
+    """Unified PyTorch module bundling ORB backbone, physical heads, optional LDOSHead, and spin modules."""
 
-    def __init__(self, model: nn.Module, ldos_head: LDOSHead | None = None) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        ldos_head: LDOSHead | None = None,
+        spin_adapter: SpinConditioningAdapter | None = None,
+        magmom_head: MagmomHead | None = None,
+    ) -> None:
         super().__init__()
         self.model = model
         self.ldos_head = ldos_head
+        self.spin_adapter = spin_adapter
+        self.magmom_head = magmom_head
 
-    def forward(self, batch: Any) -> dict[str, torch.Tensor]:
-        """Compute absolute energy, forces, optional stress, optional LDOS, and node features."""
+    def forward(
+        self,
+        batch: Any,
+        magmoms: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute absolute energy, forces, optional stress, optional LDOS, magmoms, and node features."""
         out = self.model(batch)
         raw_energy = out["energy"]
         if "energy" in getattr(self.model, "heads", {}):
@@ -56,16 +70,34 @@ class OrbDOSFullModel(nn.Module):
         stress = out.get("stress", out.get("grad_stress"))
         node_features = out["node_features"]
 
+        if self.spin_adapter is not None:
+            edge_vecs = batch.edge_features.get("vectors") if hasattr(batch, "edge_features") else None
+            edge_dists = torch.linalg.norm(edge_vecs, dim=-1) if edge_vecs is not None else None
+            h_even, h_odd, delta_e_mag = self.spin_adapter(
+                node_features,
+                magmoms=magmoms,
+                senders=getattr(batch, "senders", None),
+                receivers=getattr(batch, "receivers", None),
+                edge_distances=edge_dists,
+            )
+            abs_energy = abs_energy + delta_e_mag.sum()
+        else:
+            h_even = node_features
+            h_odd = None
+
         results: dict[str, torch.Tensor] = {
             "energy": abs_energy,
             "forces": forces,
-            "node_features": node_features,
+            "node_features": h_even,
         }
         if stress is not None:
             results["stress"] = stress
         if self.ldos_head is not None:
             atomic_nums = getattr(batch, "atomic_numbers", None)
-            results["ldos"] = self.ldos_head(node_features, atomic_numbers=atomic_nums)
+            results["ldos"] = self.ldos_head(h_even, atomic_numbers=atomic_nums, spin_features=h_odd)
+        if self.magmom_head is not None and h_odd is not None:
+            atomic_nums = getattr(batch, "atomic_numbers", None)
+            results["magmoms"] = self.magmom_head(h_odd, h_even, atomic_numbers=atomic_nums)
         return results
 
 
@@ -113,6 +145,11 @@ def _extract_ldos_kwargs(config: dict[str, Any]) -> tuple[int, LDOSConfig]:
         dropout=0.0,
         beta=float(ldos_dict.get("beta", 2.0)),
         element_embed_dim=int(ldos_dict.get("element_embed_dim", 0)),
+        spin_polarized=bool(ldos_dict.get("spin_polarized", False)),
+        spin_basis=str(ldos_dict.get("spin_basis", "total_diff")),
+        spin_hidden_dim=int(ldos_dict.get("spin_hidden_dim", 512)),
+        spin_adapter_dim=int(ldos_dict.get("spin_adapter_dim", 128)),
+        magmom_head=bool(ldos_dict.get("magmom_head", False)),
     )
     return latent_dim, ldos_cfg
 
@@ -127,6 +164,7 @@ class ASEOrbDOSCalculator(Calculator):
         "stress",
         "node_features",
         "ldos",
+        "magmoms",
     ]
 
     def __init__(
@@ -152,14 +190,31 @@ class ASEOrbDOSCalculator(Calculator):
         self.model.eval()
 
         self.ldos_head: LDOSHead | None = None
+        self.spin_adapter: SpinConditioningAdapter | None = None
+        self.magmom_head: MagmomHead | None = None
         if checkpoint.get("ldos_head_state") is not None:
             latent_dim, ldos_cfg = _extract_ldos_kwargs(config)
             self.ldos_head = build_heads(latent_dim=latent_dim, device=device, ldos_cfg=ldos_cfg)
             assert self.ldos_head is not None
             self.ldos_head.load_state_dict(checkpoint["ldos_head_state"])
             self.ldos_head.eval()
+            if ldos_cfg.spin_polarized or checkpoint.get("spin_adapter_state") is not None:
+                self.spin_adapter, self.magmom_head = build_spin_modules(
+                    latent_dim=latent_dim, device=device, ldos_cfg=ldos_cfg
+                )
+                if self.spin_adapter is not None and checkpoint.get("spin_adapter_state") is not None:
+                    self.spin_adapter.load_state_dict(checkpoint["spin_adapter_state"])
+                    self.spin_adapter.eval()
+                if self.magmom_head is not None and checkpoint.get("magmom_head_state") is not None:
+                    self.magmom_head.load_state_dict(checkpoint["magmom_head_state"])
+                    self.magmom_head.eval()
 
-        self.full_model = OrbDOSFullModel(self.model, self.ldos_head)
+        self.full_model = OrbDOSFullModel(
+            self.model,
+            self.ldos_head,
+            spin_adapter=self.spin_adapter,
+            magmom_head=self.magmom_head,
+        )
 
     def calculate(
         self,
@@ -175,13 +230,17 @@ class ASEOrbDOSCalculator(Calculator):
 
         target_atoms = self.atoms if atoms is None else atoms
         batch = self.atoms_adapter.from_ase_atoms(target_atoms).to(self.device)
+        magmoms_t: torch.Tensor | None = None
+        if self.spin_adapter is not None:
+            init_m = np.asarray(target_atoms.get_initial_magnetic_moments(), dtype=np.float32)
+            magmoms_t = torch.as_tensor(init_m, dtype=torch.float32, device=self.device)
         if self.is_conservative:
             with torch.set_grad_enabled(True):
                 batch.positions.requires_grad_(True)
-                out = self.full_model(batch)
+                out = self.full_model(batch, magmoms=magmoms_t)
         else:
             with torch.no_grad():
-                out = self.full_model(batch)
+                out = self.full_model(batch, magmoms=magmoms_t)
 
         energy = float(out["energy"].item())
         self.results = {
@@ -197,6 +256,8 @@ class ASEOrbDOSCalculator(Calculator):
             self.results["stress"] = stress_np
         if out.get("ldos") is not None:
             self.results["ldos"] = out["ldos"].detach().cpu().numpy()
+        if out.get("magmoms") is not None:
+            self.results["magmoms"] = out["magmoms"].detach().cpu().numpy()
         return self.results
 
 
@@ -267,14 +328,18 @@ class TracedOrbDOSModule(nn.Module):
         ldos_head: LDOSHead | None,
         radius: float = 6.0,
         max_num_neighbors: int = 20,
+        spin_adapter: SpinConditioningAdapter | None = None,
+        magmom_head: MagmomHead | None = None,
     ) -> None:
         super().__init__()
         self.model = model
         self.ldos_head = ldos_head
+        self.spin_adapter = spin_adapter
+        self.magmom_head = magmom_head
         self.radius = float(radius)
         self.max_num_neighbors = int(max_num_neighbors)
 
-    def forward(
+    def _run_backbone(
         self,
         positions: torch.Tensor,
         atomic_numbers: torch.Tensor,
@@ -284,7 +349,7 @@ class TracedOrbDOSModule(nn.Module):
         cell: torch.Tensor,
         n_node: torch.Tensor,
         n_edge: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         shifts_cart = torch.matmul(unit_shifts, cell)
         vectors = positions[receivers] - positions[senders] + shifts_cart
         z_long = atomic_numbers.long()
@@ -317,11 +382,71 @@ class TracedOrbDOSModule(nn.Module):
         node_features = out["node_features"]
         e_raw = self.model.heads["energy"](node_features, ag)  # type: ignore[index]
         e_abs = self.model.heads["energy"].absolute_energy(e_raw, ag, fp64=False)  # type: ignore[index]
+        return e_abs, node_features, z_long, vectors
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        atomic_numbers: torch.Tensor,
+        senders: torch.Tensor,
+        receivers: torch.Tensor,
+        unit_shifts: torch.Tensor,
+        cell: torch.Tensor,
+        n_node: torch.Tensor,
+        n_edge: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        e_abs, node_features, z_long, _ = self._run_backbone(
+            positions, atomic_numbers, senders, receivers, unit_shifts, cell, n_node, n_edge
+        )
         if self.ldos_head is not None:
             ldos = self.ldos_head(node_features, z_long)
         else:
             ldos = positions.new_empty((positions.size(0), 0))
         return e_abs, node_features, ldos
+
+
+class TracedSpinOrbDOSModule(TracedOrbDOSModule):
+    """Spin-polarized TorchScript wrapper returning ``(energy[1], node_features[N,D], ldos[N,2,M], magmoms[N])``."""
+
+    def forward(  # type: ignore[override]
+        self,
+        positions: torch.Tensor,
+        atomic_numbers: torch.Tensor,
+        senders: torch.Tensor,
+        receivers: torch.Tensor,
+        unit_shifts: torch.Tensor,
+        cell: torch.Tensor,
+        n_node: torch.Tensor,
+        n_edge: torch.Tensor,
+        magmoms: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        e_abs, node_features, z_long, vectors = self._run_backbone(
+            positions, atomic_numbers, senders, receivers, unit_shifts, cell, n_node, n_edge
+        )
+        edge_dists = torch.linalg.norm(vectors, dim=-1)
+        if self.spin_adapter is not None:
+            h_even, h_odd, delta_e_mag = self.spin_adapter(
+                node_features,
+                magmoms=magmoms,
+                senders=senders.long(),
+                receivers=receivers.long(),
+                edge_distances=edge_dists,
+            )
+            e_abs = e_abs + delta_e_mag.sum()
+        else:
+            h_even = node_features
+            h_odd = torch.zeros_like(node_features)
+
+        if self.ldos_head is not None:
+            ldos = self.ldos_head(h_even, z_long, spin_features=h_odd)
+        else:
+            ldos = positions.new_empty((positions.size(0), 2, 0))
+
+        if self.magmom_head is not None:
+            pred_magmoms = self.magmom_head(h_odd, h_even, atomic_numbers=z_long)
+        else:
+            pred_magmoms = torch.zeros_like(magmoms)
+        return e_abs, h_even, ldos, pred_magmoms
 
 
 def _append_f32(buf: bytearray, tensor: torch.Tensor | np.ndarray, expected_shape: tuple[int, ...]) -> None:
@@ -358,15 +483,19 @@ def pack_corrorb3_v2(
     max_neighbors: int = 20,
     r_max: float = 6.0,
     fermi_referenced: bool = True,
+    spin_adapter_sd: dict[str, Any] | None = None,
+    magmom_head_sd: dict[str, Any] | None = None,
 ) -> bytes:
-    """Pack ORB-v3 + LDOSHead weights into Correlation's ``CORRORB3`` v2 flat binary format.
+    """Pack ORB-v3 + LDOSHead (and optional spin/magmom heads) into Correlation's ``CORRORB3`` v2 format.
 
     Header (72 bytes, ``<8s10I4f2I`` — first 64 bytes identical to ``CORRORB3`` v1):
       - ``magic`` (8B ``"CORRORB3"``), ``version`` (uint32 = 2)
       - ``latent_dim``, ``mlp_hidden_dim``, ``head_hidden_dim``, ``ldos_hidden_dim``
       - ``num_stacks``, ``num_rbf``, ``l_max``, ``ldos_bins``, ``max_neighbors``
       - ``r_max``, ``ldos_emin``, ``ldos_emax``, ``ldos_sigma``
-      - ``element_embed_dim`` (uint32, e.g. 64 or 0), ``flags`` (uint32 bitmask)
+      - ``element_embed_dim`` (uint32, e.g. 64 or 0), ``flags`` (uint32 bitmask:
+        bit 0 = direct forces, bit 1 = direct stress, bit 2 = Fermi-referenced,
+        bit 3 = spin-polarized 2-channel total_diff LDOS, bit 4 = site magmom head)
     """
     latent_dim = int(sd["model.atom_emb.embeddings.weight"].shape[1])
     mlp_hidden_dim = int(sd["model._encoder._node_fn.mlp.NN-0.weight"].shape[0])
@@ -382,10 +511,14 @@ def pack_corrorb3_v2(
 
     has_direct_forces = "heads.forces.mlp.NN-0.weight" in sd
     has_direct_stress = "heads.stress.mlp.NN-0.weight" in sd
+    has_spin_polarized = bool(ldos_cfg.spin_polarized and "spin_out.weight" in ldos_sd)
+    has_magmom_head = bool(magmom_head_sd is not None and "odd_out.weight" in magmom_head_sd)
     flags = (
         (FLAG_HAS_DIRECT_FORCES if has_direct_forces else 0)
         | (FLAG_HAS_DIRECT_STRESS if has_direct_stress else 0)
         | (FLAG_FERMI_REFERENCED if fermi_referenced else 0)
+        | (FLAG_SPIN_POLARIZED if has_spin_polarized else 0)
+        | (FLAG_MAGMOM_HEAD if has_magmom_head else 0)
     )
 
     buf = bytearray()
@@ -487,6 +620,47 @@ def pack_corrorb3_v2(
     _append_f32(buf, ldos_sd["mlp.7.weight"], (ldos_bins, ldos_hidden_dim))
     _append_f32(buf, ldos_sd["mlp.7.bias"], (ldos_bins,))
 
+    # 6. Optional Spin-Polarized extension (appended iff FLAG_SPIN_POLARIZED is set)
+    if has_spin_polarized:
+        spin_hidden_dim = int(ldos_sd["spin_in.weight"].shape[0])
+        spin_adapter_dim = (
+            int(spin_adapter_sd["even_in.weight"].shape[0]) if spin_adapter_sd is not None else 0
+        )
+        buf.extend(struct.pack("<2I", spin_adapter_dim, spin_hidden_dim))
+        if spin_adapter_sd is not None and spin_adapter_dim > 0:
+            _append_f32(buf, spin_adapter_sd["even_in.weight"], (spin_adapter_dim, 5))
+            _append_f32(buf, spin_adapter_sd["even_out.weight"], (latent_dim, spin_adapter_dim))
+            _append_f32(buf, spin_adapter_sd["even_node_gate.weight"], (latent_dim, latent_dim))
+            _append_f32(buf, spin_adapter_sd["even_node_gate.bias"], (latent_dim,))
+            _append_f32(buf, spin_adapter_sd["even_energy_head.weight"], (1, spin_adapter_dim))
+            _append_f32(buf, spin_adapter_sd["odd_in.weight"], (spin_adapter_dim, 4))
+            _append_f32(buf, spin_adapter_sd["odd_hidden.weight"], (spin_adapter_dim, spin_adapter_dim))
+            _append_f32(buf, spin_adapter_sd["odd_out.weight"], (latent_dim, spin_adapter_dim))
+            _append_f32(buf, spin_adapter_sd["odd_context_gate.weight"], (latent_dim, latent_dim))
+            _append_f32(buf, spin_adapter_sd["odd_context_gate.bias"], (latent_dim,))
+        _append_f32(buf, ldos_sd["spin_context_gate.0.weight"], (spin_hidden_dim, latent_dim + element_embed_dim))
+        _append_f32(buf, ldos_sd["spin_context_gate.0.bias"], (spin_hidden_dim,))
+        _append_f32(buf, ldos_sd["spin_in.weight"], (spin_hidden_dim, latent_dim))
+        _append_f32(buf, ldos_sd["spin_res1.linear.weight"], (spin_hidden_dim, spin_hidden_dim))
+        _append_f32(buf, ldos_sd["spin_res2.linear.weight"], (spin_hidden_dim, spin_hidden_dim))
+        _append_f32(buf, ldos_sd["spin_out.weight"], (ldos_bins, spin_hidden_dim))
+
+    # 7. Optional Site Magnetic Moment head extension (appended iff FLAG_MAGMOM_HEAD is set)
+    if has_magmom_head and magmom_head_sd is not None:
+        mag_hidden_dim = int(magmom_head_sd["odd_proj.weight"].shape[0])
+        mag_elem_dim = (
+            int(magmom_head_sd["element_embed.weight"].shape[1]) if "element_embed.weight" in magmom_head_sd else 0
+        )
+        buf.extend(struct.pack("<2I", mag_hidden_dim, mag_elem_dim))
+        if mag_elem_dim > 0:
+            _append_f32(buf, magmom_head_sd["element_embed.weight"], (119, mag_elem_dim))
+        _append_f32(buf, magmom_head_sd["context_gate.0.weight"], (latent_dim + mag_elem_dim,))
+        _append_f32(buf, magmom_head_sd["context_gate.0.bias"], (latent_dim + mag_elem_dim,))
+        _append_f32(buf, magmom_head_sd["context_gate.1.weight"], (mag_hidden_dim, latent_dim + mag_elem_dim))
+        _append_f32(buf, magmom_head_sd["context_gate.1.bias"], (mag_hidden_dim,))
+        _append_f32(buf, magmom_head_sd["odd_proj.weight"], (mag_hidden_dim, latent_dim))
+        _append_f32(buf, magmom_head_sd["odd_out.weight"], (1, mag_hidden_dim))
+
     return bytes(buf)
 
 
@@ -511,9 +685,27 @@ def export_mlip(
     base_model_name = checkpoint.get(
         "base_model", config.get("model", {}).get("base_model", "orb_v3_direct_inf_omat")
     )
-    _, ldos_cfg = _extract_ldos_kwargs(config)
+    latent_dim, ldos_cfg = _extract_ldos_kwargs(config)
     max_neighbors = int(getattr(adapter, "max_num_neighbors", 20))
     radius = float(getattr(adapter, "radius", 6.0))
+
+    spin_adapter: SpinConditioningAdapter | None = None
+    magmom_head: MagmomHead | None = None
+    if ldos_cfg.spin_polarized or checkpoint.get("spin_adapter_state") is not None:
+        spin_adapter, magmom_head = build_spin_modules(latent_dim=latent_dim, device=device, ldos_cfg=ldos_cfg)
+        if spin_adapter is not None and checkpoint.get("spin_adapter_state") is not None:
+            spin_adapter.load_state_dict(checkpoint["spin_adapter_state"])
+            spin_adapter.eval()
+            for p in spin_adapter.parameters():
+                p.requires_grad = False
+        if magmom_head is not None and checkpoint.get("magmom_head_state") is not None:
+            magmom_head.load_state_dict(checkpoint["magmom_head_state"])
+            magmom_head.eval()
+            for p in magmom_head.parameters():
+                p.requires_grad = False
+
+    is_spin_polarized = bool(ldos_cfg.spin_polarized and ldos_head is not None and ldos_head.spin_polarized)
+    has_magmom_head = bool(magmom_head is not None)
 
     exported: dict[str, str] = {}
     if export_format in ("lammps", "all"):
@@ -539,6 +731,8 @@ def export_mlip(
                 "base_model": base_model_name,
                 "state_dict": model.state_dict(),
                 "ldos_head_state": ldos_head.state_dict() if ldos_head is not None else None,
+                "spin_adapter_state": spin_adapter.state_dict() if spin_adapter is not None else None,
+                "magmom_head_state": magmom_head.state_dict() if magmom_head is not None else None,
                 "config": config,
                 "epoch": checkpoint.get("epoch", -1),
             },
@@ -551,17 +745,39 @@ def export_mlip(
         ts_path = out_dir / f"{mat}_correlation.ts.pt"
         dummy = ase.Atoms("Bi2", positions=[[0.0, 0.0, 0.0], [3.1, 0.0, 0.0]], cell=[15.0, 15.0, 15.0], pbc=True)
         g_dummy = adapter.from_ase_atoms(dummy).to(device)
-        wrapper = TracedOrbDOSModule(model, ldos_head, radius=radius, max_num_neighbors=max_neighbors).eval()
-        ts_inputs = (
-            g_dummy.positions,
-            g_dummy.atomic_numbers,
-            g_dummy.senders,
-            g_dummy.receivers,
-            g_dummy.edge_features["unit_shifts"],
-            g_dummy.cell.squeeze(0),
-            g_dummy.n_node,
-            g_dummy.n_edge,
-        )
+        if is_spin_polarized:
+            wrapper: TracedOrbDOSModule = TracedSpinOrbDOSModule(
+                model,
+                ldos_head,
+                radius=radius,
+                max_num_neighbors=max_neighbors,
+                spin_adapter=spin_adapter,
+                magmom_head=magmom_head,
+            ).eval()
+            dummy_magmoms = torch.zeros((g_dummy.positions.size(0),), dtype=torch.float32, device=device)
+            ts_inputs: tuple[torch.Tensor, ...] = (
+                g_dummy.positions,
+                g_dummy.atomic_numbers,
+                g_dummy.senders,
+                g_dummy.receivers,
+                g_dummy.edge_features["unit_shifts"],
+                g_dummy.cell.squeeze(0),
+                g_dummy.n_node,
+                g_dummy.n_edge,
+                dummy_magmoms,
+            )
+        else:
+            wrapper = TracedOrbDOSModule(model, ldos_head, radius=radius, max_num_neighbors=max_neighbors).eval()
+            ts_inputs = (
+                g_dummy.positions,
+                g_dummy.atomic_numbers,
+                g_dummy.senders,
+                g_dummy.receivers,
+                g_dummy.edge_features["unit_shifts"],
+                g_dummy.cell.squeeze(0),
+                g_dummy.n_node,
+                g_dummy.n_edge,
+            )
         traced = torch.jit.trace(wrapper, ts_inputs, check_trace=False)
         traced.save(str(ts_path))
         exported["torchscript_model"] = str(ts_path)
@@ -576,6 +792,8 @@ def export_mlip(
             max_neighbors=max_neighbors,
             r_max=radius,
             fermi_referenced=True,
+            spin_adapter_sd=spin_adapter.state_dict() if spin_adapter is not None else None,
+            magmom_head_sd=magmom_head.state_dict() if magmom_head is not None else None,
         )
         bin_path.write_bytes(payload)
         exported["corrorb3_v2_bin"] = str(bin_path)
@@ -589,6 +807,31 @@ def export_mlip(
             if z < len(ase.data.chemical_symbols):
                 ref_energies[ase.data.chemical_symbols[z]] = float(ref_w[z].item())
 
+    ts_inputs_sig = [
+        "positions[N,3]:f32",
+        "atomic_numbers[N]:i64",
+        "senders[E]:i64",
+        "receivers[E]:i64",
+        "unit_shifts[E,3]:f32",
+        "cell[3,3]:f32",
+        "n_node[1]:i64",
+        "n_edge[1]:i64",
+    ]
+    if is_spin_polarized:
+        ts_inputs_sig.append("magmoms[N]:f32")
+        ts_outputs_sig = [
+            "energy[1]:f32",
+            f"node_features[N,{latent_dim}]:f32",
+            f"ldos[N,2,{ldos_cfg.num_bins}]:f32",
+            "magmoms[N]:f32",
+        ]
+    else:
+        ts_outputs_sig = [
+            "energy[1]:f32",
+            f"node_features[N,{latent_dim}]:f32",
+            f"ldos[N,{ldos_cfg.num_bins}]:f32",
+        ]
+
     meta_path = out_dir / f"{mat}_metadata.json"
     meta = {
         "material": mat,
@@ -599,6 +842,11 @@ def export_mlip(
         "cutoff_angstrom": radius,
         "max_num_neighbors": max_neighbors,
         "reference_energies_ev": ref_energies,
+        "spin_polarized": is_spin_polarized,
+        "spin_channels": 2 if is_spin_polarized else 1,
+        "spin_basis": ldos_cfg.spin_basis,
+        "magmom_head": has_magmom_head,
+        "magmom_input": "optional",
         "ldos": {
             "enabled": ldos_head is not None,
             "fermi_referenced": True,
@@ -607,6 +855,9 @@ def export_mlip(
             "num_bins": ldos_cfg.num_bins,
             "sigma_ev": ldos_cfg.sigma,
             "element_embed_dim": ldos_cfg.element_embed_dim,
+            "spin_polarized": is_spin_polarized,
+            "spin_channels": 2 if is_spin_polarized else 1,
+            "spin_basis": ldos_cfg.spin_basis,
         },
         "corrorb3_v2": {
             "magic": "CORRORB3",
@@ -617,20 +868,13 @@ def export_mlip(
                 "has_direct_forces": "heads.forces.mlp.NN-0.weight" in model.state_dict(),
                 "has_direct_stress": "heads.stress.mlp.NN-0.weight" in model.state_dict(),
                 "fermi_referenced": True,
+                "spin_polarized": is_spin_polarized,
+                "magmom_head": has_magmom_head,
             },
         },
         "torchscript_signature": {
-            "inputs": [
-                "positions[N,3]:f32",
-                "atomic_numbers[N]:i64",
-                "senders[E]:i64",
-                "receivers[E]:i64",
-                "unit_shifts[E,3]:f32",
-                "cell[3,3]:f32",
-                "n_node[1]:i64",
-                "n_edge[1]:i64",
-            ],
-            "outputs": ["energy[1]:f32", "node_features[N,256]:f32", f"ldos[N,{ldos_cfg.num_bins}]:f32"],
+            "inputs": ts_inputs_sig,
+            "outputs": ts_outputs_sig,
             "conservative_forces": "F = -d(energy)/d(positions) via LibTorch autograd",
         },
         "artifacts": exported,

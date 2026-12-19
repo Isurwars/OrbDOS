@@ -546,7 +546,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--datasets",
         nargs="+",
-        choices=["cellulose", "bismuth", "universal"],
+        choices=["cellulose", "bismuth", "universal", "universal_89"],
         default=["cellulose", "bismuth"],
         help="Which datasets to homologize or merge (default: cellulose bismuth)",
     )
@@ -623,6 +623,16 @@ def main() -> None:
                 ("bismuth", args.data_dir / "bismuth.db"),
             ],
             out_db=args.data_dir / "universal_ldos.db",
+        )
+
+    if "universal_89" in args.datasets:
+        reports["universal_89"] = merge_universal_ldos_db(
+            db_specs=[
+                ("mp_dos", args.data_dir / "mp_dos.db"),
+                ("cellulose", args.data_dir / "cellulose.db"),
+                ("bismuth", args.data_dir / "bismuth.db"),
+            ],
+            out_db=args.data_dir / "universal_ldos_89.db",
         )
 
     report_path = args.data_dir / "homologization_report.json"

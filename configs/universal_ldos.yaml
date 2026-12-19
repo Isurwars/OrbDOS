@@ -1,8 +1,8 @@
 material:
   name: universal_ldos
-  elements: ["H", "C", "O", "Bi"]
-  phases: ["cellulose", "bismuth"]
-  data_path: data/universal_ldos.db
+  elements: []
+  phases: ["mp_dos", "cellulose", "bismuth"]
+  data_path: data/universal_ldos_89.db
   reference_energies_path: null
   auto_fit_reference_energies: false
 
@@ -20,7 +20,7 @@ ldos:
   element_embed_dim: 64
 
 model:
-  base_model: orb_v3_conservative_20_omat
+  base_model: orb_v3_direct_20_omat
   precision: float32-high
   latent_dim: 256
   trainable_reference_energies: false

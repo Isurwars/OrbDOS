@@ -93,14 +93,77 @@ def compute_gaussian_broadening(
 
 
 def extract_ldos(row: Any, dataset: str | None = None) -> torch.Tensor:
-    """Extract or broaden per-atom LDOS ``[N_atoms, num_bins]`` using the active ``LDOSConfig``."""
+    """Extract or broaden per-atom LDOS using the active ``LDOSConfig``.
+
+    Returns:
+        ``[N_atoms, num_bins]`` when ``spin_polarized=False``, or
+        ``[N_atoms, 2, num_bins]`` in ``(N_tot, delta_N)`` basis when ``spin_polarized=True``.
+    """
     cfg = _ACTIVE_LDOS_CONFIG
     row_data = getattr(row, "data", None) or {}
+
+    if cfg.spin_polarized:
+        if "ldos" in row_data:
+            arr = np.asarray(row_data["ldos"], dtype=np.float32)
+            if arr.shape[-1] != cfg.num_bins:
+                raise ValueError(f"Precomputed row ldos has {arr.shape[-1]} bins, expected {cfg.num_bins}")
+            if arr.ndim == 3 and arr.shape[1] == 2:
+                return torch.tensor(arr, dtype=torch.float32)
+            if arr.ndim == 2:
+                zeros = np.zeros_like(arr)
+                return torch.tensor(np.stack([arr, zeros], axis=1), dtype=torch.float32)
+            raise ValueError(f"Unexpected precomputed spin ldos shape: {arr.shape}")
+
+        if "ldos_up" in row_data and "ldos_down" in row_data:
+            up = np.asarray(row_data["ldos_up"], dtype=np.float32)
+            dn = np.asarray(row_data["ldos_down"], dtype=np.float32)
+            if up.shape[-1] != cfg.num_bins or dn.shape != up.shape:
+                raise ValueError(f"Mismatched ldos_up/ldos_down shapes: {up.shape} vs {dn.shape}")
+            return torch.tensor(np.stack([up + dn, up - dn], axis=1), dtype=torch.float32)
+
+        if "eigenvalues_up" in row_data and "eigenvalues_down" in row_data:
+            up = compute_gaussian_broadening(
+                np.asarray(row_data["eigenvalues_up"], dtype=np.float32),
+                np.asarray(row_data["weights_up"], dtype=np.float32),
+                e_min=cfg.e_min,
+                e_max=cfg.e_max,
+                num_bins=cfg.num_bins,
+                sigma=cfg.sigma,
+                eig_min_valid=cfg.eig_min_valid,
+                eig_max_valid=cfg.eig_max_valid,
+            )
+            dn = compute_gaussian_broadening(
+                np.asarray(row_data["eigenvalues_down"], dtype=np.float32),
+                np.asarray(row_data["weights_down"], dtype=np.float32),
+                e_min=cfg.e_min,
+                e_max=cfg.e_max,
+                num_bins=cfg.num_bins,
+                sigma=cfg.sigma,
+                eig_min_valid=cfg.eig_min_valid,
+                eig_max_valid=cfg.eig_max_valid,
+            )
+            return torch.tensor(np.stack([up + dn, up - dn], axis=1), dtype=torch.float32)
+
+        eigs = np.asarray(row_data["eigenvalues"], dtype=np.float32)
+        w = np.asarray(row_data["weights"], dtype=np.float32)
+        n_tot = compute_gaussian_broadening(
+            eigs,
+            w,
+            e_min=cfg.e_min,
+            e_max=cfg.e_max,
+            num_bins=cfg.num_bins,
+            sigma=cfg.sigma,
+            eig_min_valid=cfg.eig_min_valid,
+            eig_max_valid=cfg.eig_max_valid,
+        )
+        return torch.tensor(np.stack([n_tot, np.zeros_like(n_tot)], axis=1), dtype=torch.float32)
 
     if "ldos" in row_data:
         arr = np.asarray(row_data["ldos"], dtype=np.float32)
         if arr.shape[-1] != cfg.num_bins:
             raise ValueError(f"Precomputed row ldos has {arr.shape[-1]} bins, expected {cfg.num_bins}")
+        if arr.ndim == 3 and arr.shape[1] == 2:
+            arr = arr[:, 0, :]
         return torch.tensor(arr, dtype=torch.float32)
 
     eigs = np.asarray(row_data["eigenvalues"], dtype=np.float32)
@@ -116,6 +179,38 @@ def extract_ldos(row: Any, dataset: str | None = None) -> torch.Tensor:
         eig_max_valid=cfg.eig_max_valid,
     )
     return torch.tensor(grid_ldos, dtype=torch.float32)
+
+
+def extract_magmoms(row: Any, dataset: str | None = None) -> torch.Tensor:
+    """Extract per-atom collinear magnetic moments ``[N_atoms]`` in Bohr magnetons (zeros if non-magnetic)."""
+    row_data = getattr(row, "data", None) or {}
+    if "magmoms" in row_data and row_data["magmoms"] is not None:
+        return torch.as_tensor(np.asarray(row_data["magmoms"], dtype=np.float32).reshape(-1), dtype=torch.float32)
+    if hasattr(row, "magmoms") and row.magmoms is not None:
+        return torch.as_tensor(np.asarray(row.magmoms, dtype=np.float32).reshape(-1), dtype=torch.float32)
+    if hasattr(row, "initial_magmoms") and row.initial_magmoms is not None:
+        return torch.as_tensor(np.asarray(row.initial_magmoms, dtype=np.float32).reshape(-1), dtype=torch.float32)
+    n_atoms = int(row.natoms) if hasattr(row, "natoms") else len(row.numbers)
+    return torch.zeros((n_atoms,), dtype=torch.float32)
+
+
+def random_spin_flip_augmentation(atoms: ase.Atoms) -> None:
+    """Apply random global spin-inversion ``(m -> -m, delta_N -> -delta_N)`` with p=0.5."""
+    if np.random.rand() >= 0.5:
+        return
+    if "node_targets" in atoms.info:
+        nt = atoms.info["node_targets"]
+        if "magmoms" in nt:
+            nt["magmoms"] = -nt["magmoms"]
+        for ldos_k in ("ldos", "pdos", "pdos_grid"):
+            if ldos_k in nt:
+                t = nt[ldos_k]
+                if isinstance(t, torch.Tensor) and t.ndim == 3 and t.size(1) == 2:
+                    flipped = t.clone()
+                    flipped[:, 1, :] = -flipped[:, 1, :]
+                    nt[ldos_k] = flipped
+    if "node_features" in atoms.info and "magmoms" in atoms.info["node_features"]:
+        atoms.info["node_features"]["magmoms"] = -atoms.info["node_features"]["magmoms"]
 
 
 def extract_optional_stress(row: Any, dataset: str | None = None) -> torch.Tensor:
@@ -141,6 +236,12 @@ def register_ldos_property(ldos_cfg: LDOSConfig) -> None:
         dim=6,
         domain="real",
         row_to_property_fn=extract_optional_stress,
+    )
+    PROPERTIES["magmoms"] = PropertyDefinition(
+        name="magmoms",
+        dim=1,
+        domain="node",
+        row_to_property_fn=extract_magmoms,
     )
 
 
@@ -354,10 +455,13 @@ def build_train_loader(
     ref_energies: torch.Tensor | None = None,
     local_pbc: bool = True,
     sample_weights: list[float] | None = None,
+    spin_flip_augmentation: bool = False,
     **kwargs: Any,
 ) -> DataLoader:
     """Build the training ``DataLoader`` from an ASE SQLite database."""
     aug: list[Callable[[ase.Atoms], None]] = [augmentations.rotate_randomly] if augmentation else []
+    if spin_flip_augmentation:
+        aug.append(random_spin_flip_augmentation)
     target_property_config = property_definitions.instantiate_property_config(target_config)
     dataset: Any = AseSqliteDataset(
         dataset_name,

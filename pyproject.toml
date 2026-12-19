@@ -26,6 +26,9 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.8.0",
 ]
+mp = [
+    "mp-api>=0.47.2",
+]
 
 [project.scripts]
 orbdos-ingest = "orbdos.ingest:main"

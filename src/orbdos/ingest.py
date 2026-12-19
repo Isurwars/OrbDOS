@@ -61,13 +61,16 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
     coords_frac: list[list[float]] = []
     forces: list[list[float]] = []
     stress_rows: list[list[float]] = []
+    mulliken_spins: list[float] = []
     final_energy: float | None = None
     corrected_energy: float | None = None
+    fermi_energy_ev: float | None = None
 
     reading_lattice = False
     reading_positions = False
     reading_forces = False
     reading_stress = False
+    reading_mulliken = False
 
     for line in lines:
         clean = re.sub(r"\\", "", line).strip()
@@ -80,6 +83,31 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
             energy_match = re.search(r"=\s+(-?\d+\.\d+)", clean)
             if energy_match:
                 final_energy = float(energy_match.group(1))
+        elif "Fermi energy for spin" in clean or "Fermi energy" in clean and "eV" in clean:
+            fermi_match = re.search(r"(-?\d+\.\d+)\s*eV", clean)
+            if fermi_match:
+                fermi_energy_ev = float(fermi_match.group(1))
+
+        if "Atomic Populations (Mulliken)" in clean:
+            reading_mulliken = True
+            mulliken_spins = []
+            continue
+        if reading_mulliken:
+            if not clean or "======" in clean:
+                if mulliken_spins:
+                    reading_mulliken = False
+                continue
+            if "Species" in clean or "------" in clean:
+                continue
+            parts = clean.split()
+            # Spin-polarized Mulliken table ends with "... Charge(e)  Spin(hbar/2)" (8+ cols)
+            if len(parts) >= 8 and parts[1].isdigit():
+                try:
+                    mulliken_spins.append(float(parts[-1]))
+                except ValueError:
+                    pass
+            elif len(parts) < 5:
+                reading_mulliken = False
 
         if "Real Lattice(A)" in clean:
             reading_lattice = True
@@ -147,6 +175,10 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
         stress_3x3 = np.asarray(stress_rows, dtype=np.float64) * ase.units.GPa
         stress_voigt = stress_3x3.reshape(9)[[0, 4, 8, 5, 2, 1]]
 
+    magmoms_np: np.ndarray | None = None
+    if len(mulliken_spins) == len(species) and len(species) > 0:
+        magmoms_np = np.asarray(mulliken_spins, dtype=np.float32)
+
     return {
         "energy": total_energy,
         "lattice": lattice_np,
@@ -154,6 +186,8 @@ def parse_castep_file(filename: str | Path) -> dict[str, Any]:
         "positions": positions_abs,
         "forces": forces_np,
         "stress": stress_voigt,
+        "magmoms": magmoms_np,
+        "fermi_energy_ev": fermi_energy_ev,
     }
 
 
@@ -190,6 +224,80 @@ def parse_castep_bands(filename: str | Path) -> np.ndarray:
                 continue
 
     return np.asarray(eigenvalues, dtype=np.float64)
+
+
+def parse_castep_bands_full(filename: str | Path) -> dict[str, Any]:
+    """Parse all k-points, spin channels, k-point weights, and Fermi energy from a CASTEP ``.bands`` file.
+
+    Returns:
+        Dictionary with:
+          - ``eigenvalues``: ``[n_kpts, n_spins, n_bands]`` float64 array in Hartree.
+          - ``kpt_weights``: ``[n_kpts]`` float64 array of normalized k-point weights.
+          - ``fermi_energy_ha``: Optional Fermi energy in Hartree (mean of spin channels if 2).
+          - ``num_spins``: Number of spin channels (1 or 2).
+    """
+    with open(filename, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+
+    num_kpoints = 1
+    num_spins = 1
+    num_eigs = 0
+    fermi_vals: list[float] = []
+
+    kpt_weights: list[float] = []
+    # list of [spin_1_list, spin_2_list?] per k-point
+    kpt_eigs: list[list[list[float]]] = []
+    cur_kpt: int = -1
+    cur_spin: int = -1
+
+    for line in lines:
+        clean = re.sub(r"\\", "", line).strip()
+        if not clean:
+            continue
+        if clean.startswith("Number of k-points"):
+            num_kpoints = int(clean.split()[-1])
+        elif clean.startswith("Number of spin components"):
+            num_spins = int(clean.split()[-1])
+        elif clean.startswith("Number of eigenvalues"):
+            num_eigs = int(clean.split()[-1])
+        elif "Fermi energy" in clean and "atomic units" in clean:
+            nums = re.findall(r"-?\d+\.\d+(?:[eEdD][+-]?\d+)?", clean)
+            fermi_vals = [float(x.replace("D", "E").replace("d", "e")) for x in nums]
+        elif clean.startswith("K-point"):
+            parts = clean.split()
+            weight = float(parts[-1]) if len(parts) >= 6 else 1.0
+            kpt_weights.append(weight)
+            kpt_eigs.append([[] for _ in range(num_spins)])
+            cur_kpt = len(kpt_eigs) - 1
+            cur_spin = -1
+        elif clean.startswith("Spin component"):
+            cur_spin = int(clean.split()[-1]) - 1
+        elif cur_kpt >= 0 and cur_spin >= 0:
+            try:
+                kpt_eigs[cur_kpt][cur_spin].append(float(clean))
+            except ValueError:
+                pass
+
+    n_k = len(kpt_eigs) or num_kpoints
+    n_b = num_eigs or (len(kpt_eigs[0][0]) if kpt_eigs and kpt_eigs[0] else 0)
+    eigs_arr = np.zeros((n_k, num_spins, n_b), dtype=np.float64)
+    for ik, spin_lists in enumerate(kpt_eigs):
+        for ispin, vals in enumerate(spin_lists):
+            n_copy = min(len(vals), n_b)
+            eigs_arr[ik, ispin, :n_copy] = vals[:n_copy]
+
+    w_arr = np.asarray(kpt_weights, dtype=np.float64) if kpt_weights else np.ones((n_k,), dtype=np.float64)
+    w_sum = float(w_arr.sum())
+    if w_sum > 0.0:
+        w_arr = w_arr / w_sum
+
+    fermi_ha = float(np.mean(fermi_vals)) if fermi_vals else None
+    return {
+        "eigenvalues": eigs_arr,
+        "kpt_weights": w_arr,
+        "fermi_energy_ha": fermi_ha,
+        "num_spins": num_spins,
+    }
 
 
 def parse_castep_pdos_weights(filename: str | Path) -> dict[str, Any]:
@@ -253,6 +361,43 @@ def parse_castep_pdos_weights(filename: str | Path) -> dict[str, Any]:
     }
 
 
+def _flatten_castep_spin_channel(
+    weights: np.ndarray,
+    eigs_all_ha: np.ndarray,
+    kpt_w: np.ndarray,
+    species_indices_pdos: np.ndarray,
+    ions: np.ndarray,
+    unique_species: list[str],
+    species_map: dict[str, list[int]],
+    num_atoms: int,
+    spin_idx: int,
+    fermi_shift_ev: float,
+    no_logit: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Aggregate CASTEP orbital PDOS weights per atom across k-points for one spin channel."""
+    num_bands = weights.shape[1]
+    num_kpts = weights.shape[2]
+    atom_w_k = np.zeros((num_atoms, num_kpts, num_bands), dtype=np.float32)
+    for orb_idx in range(weights.shape[0]):
+        sp_idx = int(species_indices_pdos[orb_idx]) - 1
+        sym = unique_species[sp_idx]
+        ion_idx = int(ions[orb_idx]) - 1
+        atom_idx = species_map[sym][ion_idx]
+        atom_w_k[atom_idx, :, :] += weights[orb_idx, :, :, spin_idx].T
+    if num_kpts > 1:
+        atom_w_k *= kpt_w[None, :, None].astype(np.float32)
+    flat_w = atom_w_k.reshape(num_atoms, num_kpts * num_bands)
+    spin_col = min(spin_idx, eigs_all_ha.shape[1] - 1)
+    if num_kpts == 1 and eigs_all_ha.shape[0] >= 1:
+        flat_eigs = eigs_all_ha[0, spin_col, :num_bands]
+    else:
+        flat_eigs = eigs_all_ha[:num_kpts, spin_col, :num_bands].reshape(-1)
+    eigs_ev = (flat_eigs * HARTREE_TO_EV - fermi_shift_ev).astype(np.float32)
+    if not no_logit and num_kpts == 1:
+        flat_w = transform_weights_to_logit(flat_w).astype(np.float32)
+    return eigs_ev, flat_w
+
+
 def ingest_castep_dir(
     castep_dir: str | Path,
     phase: str = "default",
@@ -260,6 +405,7 @@ def ingest_castep_dir(
     no_logit: bool = False,
     require_ldos: bool = False,
     energy_is_per_atom: bool = False,
+    fermi_align: bool = False,
 ) -> list[tuple[Atoms, dict[str, Any], dict[str, Any]]]:
     """Ingest a directory of CASTEP files (with optional ``.bands`` and ``.pdos_bin``)."""
     import castepxbin
@@ -305,13 +451,17 @@ def ingest_castep_dir(
         atoms.calc = SinglePointCalculator(atoms=atoms, **calc_kwargs)
 
         data_payload: dict[str, Any] = {}
+        if frame.get("magmoms") is not None:
+            data_payload["magmoms"] = frame["magmoms"]
+            atoms.set_initial_magnetic_moments(frame["magmoms"])
+
         if has_electronic:
-            eigs_ha = parse_castep_bands(bands_path)
+            bands_full = parse_castep_bands_full(bands_path)
             if pdos_path.endswith(".pdos_weights"):
                 pdos_data = parse_castep_pdos_weights(pdos_path)
             else:
                 pdos_data = castepxbin.read_pdos_bin(pdos_path)
-            weights = pdos_data["pdos_weights"]
+            weights = pdos_data["pdos_weights"]  # [n_orb, n_bands, n_kpts, n_spins]
             ions = pdos_data["ion"]
             species_indices_pdos = pdos_data["species"]
 
@@ -325,20 +475,70 @@ def ingest_castep_dir(
             }
 
             num_atoms = len(atoms_species)
-            num_bands = weights.shape[1]
-            atom_weights = np.zeros((num_atoms, num_bands), dtype=np.float32)
-            for orb_idx in range(weights.shape[0]):
-                sp_idx = int(species_indices_pdos[orb_idx]) - 1
-                sym = unique_species[sp_idx]
-                ion_idx = int(ions[orb_idx]) - 1
-                atom_idx = species_map[sym][ion_idx]
-                atom_weights[atom_idx, :] += weights[orb_idx, :, 0, 0]
+            num_kpts = weights.shape[2]
+            num_spins = weights.shape[3]
 
-            if not no_logit:
-                atom_weights = transform_weights_to_logit(atom_weights).astype(np.float32)
+            eigs_all_ha = bands_full["eigenvalues"]  # [n_kpts, n_spins, n_bands]
+            kpt_w = bands_full["kpt_weights"]
+            if len(kpt_w) != num_kpts:
+                kpt_w = np.full((num_kpts,), 1.0 / max(1, num_kpts), dtype=np.float64)
 
-            data_payload["eigenvalues"] = (eigs_ha * HARTREE_TO_EV).astype(np.float32)
-            data_payload["weights"] = atom_weights
+            fermi_shift_ev = 0.0
+            if fermi_align:
+                if bands_full["fermi_energy_ha"] is not None:
+                    fermi_shift_ev = bands_full["fermi_energy_ha"] * HARTREE_TO_EV
+                elif frame.get("fermi_energy_ev") is not None:
+                    fermi_shift_ev = float(frame["fermi_energy_ev"])
+
+            if num_spins == 2:
+                eigs_up, w_up = _flatten_castep_spin_channel(
+                    weights,
+                    eigs_all_ha,
+                    kpt_w,
+                    species_indices_pdos,
+                    ions,
+                    unique_species,
+                    species_map,
+                    num_atoms,
+                    0,
+                    fermi_shift_ev,
+                    no_logit,
+                )
+                eigs_dn, w_dn = _flatten_castep_spin_channel(
+                    weights,
+                    eigs_all_ha,
+                    kpt_w,
+                    species_indices_pdos,
+                    ions,
+                    unique_species,
+                    species_map,
+                    num_atoms,
+                    1,
+                    fermi_shift_ev,
+                    no_logit,
+                )
+                data_payload["eigenvalues_up"] = eigs_up
+                data_payload["weights_up"] = w_up
+                data_payload["eigenvalues_down"] = eigs_dn
+                data_payload["weights_down"] = w_dn
+                data_payload["eigenvalues"] = eigs_up
+                data_payload["weights"] = w_up
+            else:
+                eigs_ev, flat_w = _flatten_castep_spin_channel(
+                    weights,
+                    eigs_all_ha,
+                    kpt_w,
+                    species_indices_pdos,
+                    ions,
+                    unique_species,
+                    species_map,
+                    num_atoms,
+                    0,
+                    fermi_shift_ev,
+                    no_logit,
+                )
+                data_payload["eigenvalues"] = eigs_ev
+                data_payload["weights"] = flat_w
 
         kvp = {"phase": phase, "source": base}
         records.append((atoms, kvp, data_payload))
@@ -367,6 +567,27 @@ def _extract_electronic_payload(atoms: Atoms) -> dict[str, Any]:
         if ldos_key in atoms.arrays:
             payload["ldos"] = np.asarray(atoms.arrays[ldos_key], dtype=np.float32)
             break
+
+    for spin_key in ("ldos_up", "ldos_down", "weights_up", "weights_down"):
+        if spin_key in atoms.arrays:
+            payload[spin_key] = np.asarray(atoms.arrays[spin_key], dtype=np.float32)
+    for eig_spin_key in ("eigenvalues_up", "eigenvalues_down"):
+        if eig_spin_key in atoms.info:
+            raw = atoms.info[eig_spin_key]
+            payload[eig_spin_key] = (
+                np.fromstring(raw, sep=" ", dtype=np.float32)
+                if isinstance(raw, str)
+                else np.asarray(raw, dtype=np.float32)
+            )
+
+    if "magmoms" in atoms.arrays:
+        payload["magmoms"] = np.asarray(atoms.arrays["magmoms"], dtype=np.float32)
+    elif atoms.calc is not None and "magmoms" in getattr(atoms.calc, "results", {}):
+        payload["magmoms"] = np.asarray(atoms.calc.results["magmoms"], dtype=np.float32)
+    elif atoms.has("initial_magmoms"):
+        init_m = np.asarray(atoms.get_initial_magnetic_moments(), dtype=np.float32)
+        if np.any(np.abs(init_m) > 0.0):
+            payload["magmoms"] = init_m
 
     return payload
 

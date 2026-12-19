@@ -38,7 +38,7 @@ from orbdos.engine import (
     train_one_epoch,
 )
 from orbdos.ingest import fit_reference_energies
-from orbdos.models import build_heads
+from orbdos.models import build_heads, build_spin_modules
 from orbdos.utils import (
     create_k_folds,
     split_train_val,
@@ -153,8 +153,13 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
         device=device,
         ldos_cfg=cfg.ldos,
     )
+    spin_adapter, magmom_head = build_spin_modules(
+        latent_dim=cfg.model.latent_dim,
+        device=device,
+        ldos_cfg=cfg.ldos,
+    )
 
-    optimizer = build_optimizer(model, ldos_head, cfg)
+    optimizer = build_optimizer(model, ldos_head, cfg, spin_adapter=spin_adapter, magmom_head=magmom_head)
     lr_scheduler, _ = build_scheduler(optimizer, cfg)
 
     start_epoch = 0
@@ -167,6 +172,8 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
             lr_scheduler,
             device=device,
             unfreeze_epoch=cfg.model.unfreeze_epoch,
+            spin_adapter=spin_adapter,
+            magmom_head=magmom_head,
         )
 
     # Dataset indexing & phase-stratified splitting
@@ -204,6 +211,8 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
         node_targets.append("forces")
     if cfg.ldos.enabled:
         node_targets.append("ldos")
+    if cfg.ldos.spin_polarized or cfg.ldos.magmom_head or cfg.loss.magmom_weight > 0.0:
+        node_targets.append("magmoms")
     graph_targets: list[str] = []
     if cfg.loss.energy_weight > 0.0:
         graph_targets.append("energy")
@@ -234,6 +243,7 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
         ref_energies=custom_refs.cpu() if custom_refs is not None else None,
         local_pbc=cfg.data.local_pbc,
         sample_weights=sample_weights,
+        spin_flip_augmentation=cfg.data.spin_flip_augmentation,
     )
     eval_loader = build_eval_loader(
         dataset_name=cfg.material.name,
@@ -286,6 +296,8 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
             device=device,
             epoch=epoch,
             target_variances=target_variances,
+            spin_adapter=spin_adapter,
+            magmom_head=magmom_head,
         )
         logger.info("Epoch %d train loss/total=%.5f", epoch, train_metrics.get("loss/total", float("nan")))
 
@@ -305,6 +317,8 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
                 plot_path=plot_path,
                 material_name=cfg.material.name,
                 ldos_only=eval_ldos_only,
+                spin_adapter=spin_adapter,
+                magmom_head=magmom_head,
             )
             if eval_ldos_only:
                 score = cfg.loss.ldos_weight * last_eval.get("ldos_mae", 0.0) if cfg.ldos.enabled else 0.0
@@ -327,6 +341,8 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
                     lr_scheduler,
                     config=cfg.to_dict(),
                     filename="best_model.ckpt",
+                    spin_adapter=spin_adapter,
+                    magmom_head=magmom_head,
                 )
             if lr_scheduler is not None:
                 if isinstance(lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
@@ -348,6 +364,8 @@ def run_training(cfg: OrbDOSConfig) -> dict[str, float]:
                 optimizer,
                 lr_scheduler,
                 config=cfg.to_dict(),
+                spin_adapter=spin_adapter,
+                magmom_head=magmom_head,
             )
 
     return last_eval

@@ -38,6 +38,15 @@ class LDOSConfig:
     eig_min_valid: float = -100.0
     eig_max_valid: float = 40.0
     element_embed_dim: int = 0
+    spin_polarized: bool = False
+    spin_basis: str = "total_diff"  # "total_diff" | "up_down"
+    spin_hidden_dim: int = 512
+    spin_adapter_dim: int = 128
+    magmom_head: bool = False
+    spin_diff_weight: float = 1.0
+    fermi_window_ev: float = 1.0
+    fermi_weight: float = 3.0
+    mag_sum_rule_weight: float = 0.5
 
     @property
     def delta_e(self) -> float:
@@ -67,6 +76,7 @@ class LossConfig:
     forces_weight: float = 10.0
     stress_weight: float = 0.0
     ldos_weight: float = 1.0
+    magmom_weight: float = 0.0
     force_loss_type: str = "mse"  # "mse" | "huber"
     huber_delta: float = 0.5
     use_variance_scaling: bool = False
@@ -86,6 +96,7 @@ class DataConfig:
     balance_by_phase: bool = False
     data_fraction: float = 1.0
     augmentation: bool = True
+    spin_flip_augmentation: bool = False
     use_local_graphs: bool = False
     local_cutoff: float = 6.0
     local_pbc: bool = True
@@ -137,6 +148,18 @@ class OrbDOSConfig:
                 raise ValueError(f"ldos.sigma must be > 0, got {self.ldos.sigma}")
             if self.ldos.element_embed_dim < 0:
                 raise ValueError(f"ldos.element_embed_dim must be >= 0, got {self.ldos.element_embed_dim}")
+            if self.ldos.spin_basis not in ("total_diff", "up_down"):
+                raise ValueError(
+                    f"ldos.spin_basis must be 'total_diff' or 'up_down', got {self.ldos.spin_basis!r}"
+                )
+            if self.ldos.fermi_window_ev <= 0.0:
+                raise ValueError(f"ldos.fermi_window_ev must be > 0, got {self.ldos.fermi_window_ev}")
+            if self.ldos.fermi_weight < 1.0:
+                raise ValueError(f"ldos.fermi_weight must be >= 1.0, got {self.ldos.fermi_weight}")
+            if self.ldos.mag_sum_rule_weight < 0.0:
+                raise ValueError(f"ldos.mag_sum_rule_weight must be >= 0, got {self.ldos.mag_sum_rule_weight}")
+        if self.loss.magmom_weight < 0.0:
+            raise ValueError(f"loss.magmom_weight must be >= 0, got {self.loss.magmom_weight}")
         if self.loss.force_loss_type not in ("mse", "huber"):
             raise ValueError(f"loss.force_loss_type must be 'mse' or 'huber', got {self.loss.force_loss_type!r}")
         if self.loss.huber_delta <= 0.0:
